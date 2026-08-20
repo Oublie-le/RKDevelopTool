@@ -1,0 +1,45 @@
+name: macOS source CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test source and compile Universal executable
+    runs-on: macos-14
+    timeout-minutes: 20
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun clang --version
+
+      - name: Confirm proprietary artifacts are absent
+        run: |
+          unexpected=$(find Vendor -mindepth 1 ! -path 'Vendor/README.md' -print)
+          test -z "${unexpected}"
+
+      - name: Run non-destructive tests
+        run: make test
+
+      - name: Compile source-only Universal executable
+        run: |
+          make source-build
+          lipo build/RKDevelopTool -verify_arch arm64 x86_64

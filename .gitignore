@@ -1,0 +1,26 @@
+.build/
+build/
+dist/
+.DS_Store
+*.dSYM
+*.dSYM.zip
+*.dmg
+*.pkg
+*.app/
+*.img
+*.log
+*.p12
+*.cer
+*.mobileprovision
+.env
+.env.*
+firmware/
+loader/
+
+# Proprietary Rockchip SDK artifacts are local inputs, never repository content.
+Vendor/*
+!Vendor/README.md
+Vendor/upgrade_tool
+Vendor/SHA256SUMS
+Vendor/*.sha256
+Vendor/*.sha256sum
