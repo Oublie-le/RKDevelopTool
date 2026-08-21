@@ -16,7 +16,7 @@
 - GUI 源码可编译为 arm64 + x86_64 Universal 程序；烧录功能需在本地构建时显式注入有权使用的 macOS `upgrade_tool`；
 - 自动检测 Loader、MaskRom、MSC 设备；
 - Rockchip `update.img` 整包升级（`UF`）及可选 `-noreset`；
-- 单分区镜像写入、下载 Loader、擦除 Flash、解包固件；
+- 单分区镜像写入、下载 Loader、当前 eMMC 用户区全部擦除、解包固件；
 - 读取分区、芯片、Flash、序列号和安全模式信息；
 - 实时合并进程输出与厂商文件日志，展示阶段和百分比进度；
 - 写入前重新扫描设备；没有设备或检测到多台设备时阻止危险操作；
@@ -33,6 +33,8 @@
 完整步骤和故障排查请阅读[中文使用指南](docs/user-guide.md)。命令格式和解析细节见 [`upgrade_tool` 技术说明](docs/upgrade_tool.md)。
 
 路径中含空格时无需手工加双引号。界面通过 `NSTask.arguments` 直接传递绝对路径；日志中的双引号只是可读性展示，不属于路径内容。
+
+高级功能页的“全部擦除”仅适用于已运行 Loader、且当前存储已确认为 eMMC 的设备，操作时不需选择镜像或 Loader 文件。MaskRom 设备须先下载匹配的 Loader。该操作只擦除当前 eMMC 的用户 LBA 区，不包含 boot0、boot1 和 RPMB，不是安全擦除，也不会自动写入固件。
 
 ## 源码构建
 
@@ -77,7 +79,7 @@ RKDevelopTool.app/Contents/
 
 ## 测试与流水线
 
-`make test` 覆盖命令解析、设备列表、固件信息、流式输出、进度、取消、厂商日志会话归属和大输出回归。假工具只接受安全测试场景，自动化不会执行 `UF`、`EF`、`DI` 或 `DB`。
+`make test` 覆盖命令解析、设备列表、固件信息、流式输出、进度、取消、厂商日志会话归属和大输出回归。假工具只接受安全测试场景，自动化不会执行 `UF`、`EF`、`EL`、`DI` 或 `DB`。
 
 GitHub Actions 在 push、pull request 和手动触发时自动：
 

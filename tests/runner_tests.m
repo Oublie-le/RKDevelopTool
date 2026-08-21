@@ -166,6 +166,8 @@ static void TestCommandSpecificSuccess(NSURL *fakeTool) {
     Check(!RKOperationSucceeded(@"DI", 0, @"Download parameter ok.", NO), @"普通 DI 不认 parameter 成功");
     Check(RKOperationSucceeded(@"DI -p", 0, @"Download parameter ok.", NO), @"DI -p 只认 parameter 成功");
     Check(!RKOperationSucceeded(@"DI -p", 0, @"Download image ok.", NO), @"DI -p 不认 image 成功");
+    Check(RKOperationSucceeded(@"EL", 0, @"Erase LBA ok.", NO), @"EL 只认明确的 LBA 擦除终态");
+    Check(!RKOperationSucceeded(@"EL", 0, @"Erase Flash Success", NO), @"EL 不得把 EF 成功词当作自己的终态");
     Check(!RKOperationSucceeded(@"UF", 0, @"Upgrade firmware ok.\nReset Device Fail", NO), @"终态后出现失败不得成功");
 }
 

@@ -31,6 +31,33 @@ int main(void) {
         Check([sfi[@"loader"] isEqualToString:@"1.100"], @"SFI Loader 解析");
         Check([sfi[@"chip"] isEqualToString:@"3576"], @"SFI Chip Tag 解析");
 
+        Check(RKIsValidLocationID(@"1433"), @"LocationID 保留无 0x 的十六进制文本");
+        Check(RKIsValidLocationID(@"00aB12"), @"LocationID 允许大小写十六进制");
+        Check(!RKIsValidLocationID(@"0x1433"), @"LocationID 拒绝 0x 前缀");
+        Check(!RKIsValidLocationID(@"123456789"), @"LocationID 拒绝超过 uint32");
+        Check(!RKIsValidLocationID(@"14-33"), @"LocationID 拒绝分隔符");
+        Check([RKCommandNameFromArguments(@[@"EL", @"0", @"0x2000"]) isEqualToString:@"EL"], @"普通参数提取命令");
+        Check([RKCommandNameFromArguments(@[@"-s", @"14aF", @"EL", @"0", @"0x2000"]) isEqualToString:@"EL"], @"跳过 -s LocationID 提取命令");
+        Check(RKCommandNameFromArguments(@[@"-s", @"bad-location", @"EL"]).length == 0, @"拒绝非法 -s LocationID");
+        Check(RKCommandNameFromArguments(@[@"-s", @"1433"]).length == 0, @"拒绝缺失命令的 -s");
+
+        NSDictionary *smallFlash = RKParseFlashInfo(@"Flash Size: 4MB,value=0x2000");
+        Check([smallFlash[@"sectors"] unsignedLongLongValue] == 0x2000ULL, @"RFI 0x2000 扇区数");
+        Check([smallFlash[@"bytes"] unsignedLongLongValue] == 4ULL * 1024ULL * 1024ULL, @"0x2000 扇区等于 4 MiB");
+        NSDictionary *largeFlash = RKParseFlashInfo(@"Manufacturer: SAMSUNG, value=0x15\nFlash Size: 119448MB,value=0x0E94C000");
+        Check([largeFlash[@"sectors"] unsignedLongLongValue] == 0x0E94C000ULL, @"RFI 精确 raw 扇区数");
+        Check([largeFlash[@"sizeMB"] unsignedLongLongValue] == 119448ULL, @"RFI MB 显示值");
+        Check([largeFlash[@"manufacturer"] isEqualToString:@"SAMSUNG"], @"RFI Manufacturer");
+        Check(RKParseFlashInfo(@"Flash Size: 119448MB") == nil, @"RFI 拒绝缺失 raw value");
+        Check(RKParseFlashInfo(@"Flash Size: 0MB,value=0x0") == nil, @"RFI 拒绝零扇区");
+        Check(RKParseFlashInfo(@"Flash Size: 2097152MB,value=0x100000000") == nil, @"RFI 拒绝 uint32 溢出");
+        Check(RKParseFlashInfo(@"Flash Size: 2097151MB,value=0xffffffff") == nil, @"RFI 拒绝厂商未公开的全容量哨兵值");
+        Check(RKParseFlashInfo(@"Flash Size: 5MB,value=0x2000") == nil, @"RFI 拒绝 MB 与 raw 扇区数不一致");
+        Check(RKParseFlashInfo(@"Flash Size: brokenMB,value=0x2000") == nil, @"RFI 拒绝错误文本");
+        Check(RKOutputIndicatesEMMC(@"Flash ID: 45 4D 4D 43"), @"RID EMMC ASCII ID");
+        Check(RKOutputIndicatesEMMC(@"Flash Type: eMMC"), @"RFI EMMC 文本");
+        Check(!RKOutputIndicatesEMMC(@"Flash ID: EF 40 18 00\nFlash Type: SPI NOR"), @"SPI NOR 不误判为 eMMC");
+
         RKOutputFramer *framer = [[RKOutputFramer alloc] init];
         Check([framer appendData:[@"line 1\rDown" dataUsingEncoding:NSUTF8StringEncoding]].count == 1, @"分片第一行");
         NSArray *framed = [framer appendData:[@"load (5%)\r\nlast" dataUsingEncoding:NSUTF8StringEncoding]];
@@ -43,6 +70,7 @@ int main(void) {
         Check(RKOutputContainsSuccess(@"Download Firmware Success"), @"厂商成功标记识别");
         Check(RKOutputContainsSuccess(@"Download parameter ok."), @"Parameter 成功标记识别");
         Check(RKOutputContainsSuccess(@"Erase Flash Success"), @"擦除成功标记识别");
+        Check(RKOutputContainsSuccess(@"Erase LBA ok."), @"EL 成功标记识别");
         Check(RKOutputIndicatesCommandSuccess(@"UF", @"Download Firmware Success\nUpgrade firmware ok."), @"UF 最终成功标记");
         Check(!RKOutputIndicatesCommandSuccess(@"UF", @"Download Boot Success\nDownload Firmware Success"), @"UF 中间成功不能代替终态");
         Check(RKOutputIndicatesCommandSuccess(@"DI -p", @"Download parameter ok."), @"DI -p Parameter 终态");
@@ -52,6 +80,11 @@ int main(void) {
         Check(!RKOutputContainsFailure(@"Upgrade firmware ok."), @"成功词不误判");
         Check(!RKOutputContainsFailure(@"ftruncate: Invalid argument\nUpgrade firmware ok."), @"最终成功覆盖非致命警告");
         Check(RKOutputContainsFailure(@"Download Firmware Success\nCheck Chip Fail"), @"后续失败不被早期成功覆盖");
+        Check(RKOperationSucceeded(@"EL", 0, @"Erase LBA ok.", NO), @"EL 明确终态成功");
+        Check(!RKOperationSucceeded(@"EL", 0, @"Erase blocks completed", NO), @"EL 缺少明确成功词");
+        Check(!RKOperationSucceeded(@"EL", 9, @"Erase LBA ok.", NO), @"EL 非零退出码优先");
+        Check(!RKOperationSucceeded(@"EL", 0, @"Erase LBA ok.\nErase LBA Fail", NO), @"EL 后续失败优先");
+        Check(!RKOperationSucceeded(@"EL", 0, @"Erase LBA ok.", YES), @"EL 取消请求优先");
         puts("PASS: 解析与安全回归测试全部通过");
     }
     return 0;

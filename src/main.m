@@ -472,6 +472,48 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
     return @{@"status": @(timedOut ? -2 : status), @"output": RKStripANSI(output)};
 }
 
+static BOOL RKCaptureSucceeded(NSDictionary *capture) {
+    return [capture[@"status"] intValue] == 0 && !RKOutputContainsFailure(capture[@"output"] ?: @"");
+}
+
+static BOOL RKDeviceHasUsableLocation(NSDictionary *device) {
+    NSString *location = device[@"location"];
+    return RKIsValidLocationID(location ?: @"");
+}
+
+static BOOL RKIsSameEraseTarget(NSDictionary *expected, NSDictionary *actual) {
+    if (!RKDeviceHasUsableLocation(expected) || !RKDeviceHasUsableLocation(actual)) return NO;
+    if (![[expected[@"location"] lowercaseString] isEqualToString:[actual[@"location"] lowercaseString]]) return NO;
+    if (![[expected[@"vid"] lowercaseString] isEqualToString:[actual[@"vid"] lowercaseString]]) return NO;
+    if (![[expected[@"pid"] lowercaseString] isEqualToString:[actual[@"pid"] lowercaseString]]) return NO;
+    NSString *expectedSerial = expected[@"serial"] ?: @"";
+    NSString *actualSerial = actual[@"serial"] ?: @"";
+    if ((expectedSerial.length || actualSerial.length) && ![expectedSerial isEqualToString:actualSerial]) return NO;
+    return YES;
+}
+
+static NSString *RKFormattedInteger(unsigned long long value) {
+    NSNumberFormatter *formatter = [[NSNumberFormatter alloc] init];
+    formatter.numberStyle = NSNumberFormatterDecimalStyle;
+    formatter.usesGroupingSeparator = YES;
+    formatter.maximumFractionDigits = 0;
+    return [formatter stringFromNumber:@(value)] ?: [NSString stringWithFormat:@"%llu", value];
+}
+
+static NSString *RKIECSizeForBytes(unsigned long long bytes) {
+    static NSArray<NSString *> *units;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ units = @[@"B", @"KiB", @"MiB", @"GiB", @"TiB"]; });
+    double value = (double)bytes;
+    NSUInteger unit = 0;
+    while (value >= 1024.0 && unit + 1 < units.count) {
+        value /= 1024.0;
+        unit++;
+    }
+    if (unit == 0) return [NSString stringWithFormat:@"%llu B", bytes];
+    return [NSString stringWithFormat:@"%.2f %@", value, units[unit]];
+}
+
 @interface RKMainWindowController : NSWindowController <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
 - (BOOL)hasActiveWork;
 - (void)prepareToTerminateWithCompletion:(dispatch_block_t)completion;
@@ -731,7 +773,7 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
         @[@"读取芯片信息", @"RCI"], @[@"读取 Flash ID", @"RID"], @[@"读取 Flash 信息", @"RFI"],
         @[@"读取序列号", @"RSN"], @[@"读取安全模式", @"RSM"], @[@"读取能力", @"RCB"],
         @[@"复位设备", @"RD"], @[@"切换存储", @"SSD"], @[@"切换 USB3", @"SU3"],
-        @[@"下载 Loader…", @"DB_FILE"], @[@"擦除 Flash…", @"EF_FILE"], @[@"解包固件…", @"EXF_FILE"]
+        @[@"下载 Loader…", @"DB_FILE"], @[@"全部擦除 eMMC…", @"ERASE_EMMC"], @[@"解包固件…", @"EXF_FILE"]
     ];
     NSMutableArray *buttons = [NSMutableArray array];
     for (NSArray *spec in specs) {
@@ -741,7 +783,7 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
         [buttons addObject:button];
     }
     self.advancedButtons = buttons;
-    self.advancedWarning = [NSTextField wrappingLabelWithString:@"警告：擦除、切换存储与写入操作可能造成数据丢失。请确认固件与芯片型号完全匹配。"];
+    self.advancedWarning = [NSTextField wrappingLabelWithString:@"警告：“全部擦除 eMMC”会永久删除当前 eMMC 用户区的所有 LBA 数据，不会自动写入固件。"];
     self.advancedWarning.textColor = RKDanger();
     self.advancedWarning.font = RKWindowsFont(13, YES);
     [page addSubview:self.advancedWarning];
@@ -1030,7 +1072,7 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
     NSString *command = sender.identifier;
     if ([command isEqualToString:@"LD"]) { [self refreshDevices:nil]; return; }
     if ([command isEqualToString:@"DB_FILE"]) { [self downloadBoot]; return; }
-    if ([command isEqualToString:@"EF_FILE"]) { [self eraseFlash]; return; }
+    if ([command isEqualToString:@"ERASE_EMMC"]) { [self eraseEMMCUserArea]; return; }
     if ([command isEqualToString:@"EXF_FILE"]) { [self extractFirmware]; return; }
     NSSet *allowed = [NSSet setWithArray:@[@"TD", @"PL", @"RCI", @"RID", @"RFI", @"RSN", @"RSM", @"RCB", @"RD", @"SSD", @"SU3"]];
     if (![allowed containsObject:command]) return;
@@ -1046,10 +1088,248 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
     [self preflightAndRun:@"下载 Loader" arguments:@[@"DB", url.path]];
 }
 
-- (void)eraseFlash {
-    NSURL *url = [self openFileWithTitle:@"选择擦除所需 Loader 或固件" types:@[@"bin", @"img"]];
-    if (!url || ![self confirmTitle:@"确认擦除 Flash？" message:@"此操作会删除设备存储中的数据，且不可撤销。" action:@"擦除" critical:YES]) return;
-    [self preflightAndRun:@"擦除 Flash" arguments:@[@"EF", url.path]];
+- (BOOL)confirmEMMCUserAreaEraseForDevice:(NSDictionary *)device
+                                flashInfo:(NSDictionary *)flashInfo {
+    unsigned long long sectors = [flashInfo[@"sectors"] unsignedLongLongValue];
+    unsigned long long bytes = [flashInfo[@"bytes"] unsignedLongLongValue];
+    NSString *manufacturer = flashInfo[@"manufacturer"] ?: @"未识别（RFI 未返回厂商）";
+    NSString *message = [NSString stringWithFormat:
+        @"设备：%@\n"
+         "LocationID：%@\n"
+         "当前模式：%@\n"
+         "存储类型：eMMC\n"
+         "厂商：%@\n"
+         "精确扇区数：%@（0x%llx）\n"
+         "IEC 容量：%@（%@ 字节）\n"
+         "擦除范围：用户区 LBA 0 至 %@\n\n"
+         "不包含 eMMC boot0、boot1 和 RPMB 独立硬件区域。\n"
+         "确认后软件会再次校验同一设备和相同容量，然后固定执行 EL 0 0x%llx。\n"
+         "擦除完成后不会自动执行 UF 或写入任何固件。",
+        [self displayName:device], device[@"location"], [device[@"mode"] uppercaseString], manufacturer,
+        RKFormattedInteger(sectors), sectors, RKIECSizeForBytes(bytes), RKFormattedInteger(bytes),
+        RKFormattedInteger(sectors - 1), sectors];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = @"永久删除当前 eMMC 用户区的全部数据？";
+    alert.informativeText = message;
+    NSButton *cancel = [alert addButtonWithTitle:@"取消（默认）"];
+    NSButton *erase = [alert addButtonWithTitle:@"全部擦除"];
+    cancel.keyEquivalent = @"\r";
+    erase.keyEquivalent = @"";
+    return [alert runModal] == NSAlertSecondButtonReturn;
+}
+
+- (void)eraseEMMCUserArea {
+    if (self.terminating) return;
+    if (self.runner.running || self.operationActive) {
+        [self showError:@"已有操作正在运行，请等待完成或先取消。"];
+        return;
+    }
+    if (self.pollInFlight) {
+        [self showError:@"正在检测设备，请稍后再点击“全部擦除 eMMC”。"];
+        return;
+    }
+    NSURL *tool = self.toolURL;
+    if (!tool) {
+        [self showError:@"App 内置 upgrade_tool 缺失，请重新构建应用。"];
+        return;
+    }
+
+    self.pollInFlight = YES;
+    self.operationLabel.stringValue = @"全部擦除：正在执行只读预检…";
+    [self appendLog:@"全部擦除 eMMC 只读预检：LD → RID → RFI → RFI。此阶段不会写入设备。"];
+    [self appendLog:@"» upgrade_tool LD（只读预检）"];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *ldCapture = RKCapture(tool, @[@"LD"]);
+        NSArray *devices = RKParseDevices(ldCapture[@"output"] ?: @"");
+        NSDictionary *ridCapture = nil;
+        NSDictionary *rfiCapture1 = nil;
+        NSDictionary *rfiCapture2 = nil;
+        if (RKCaptureSucceeded(ldCapture) && devices.count == 1) {
+            NSDictionary *device = devices.firstObject;
+            NSString *vid = [device[@"vid"] lowercaseString];
+            NSString *mode = [device[@"mode"] lowercaseString];
+            NSString *location = device[@"location"];
+            if ([vid isEqualToString:@"0x2207"] && [@[@"loader", @"maskrom"] containsObject:mode] && RKIsValidLocationID(location)) {
+                ridCapture = RKCapture(tool, @[@"-s", location, @"RID"]);
+                rfiCapture1 = RKCapture(tool, @[@"-s", location, @"RFI"]);
+                rfiCapture2 = RKCapture(tool, @[@"-s", location, @"RFI"]);
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) selfRef = weakSelf;
+            if (!selfRef) return;
+            if (selfRef.terminating) {
+                selfRef.pollInFlight = NO;
+                [selfRef finishTerminationIfPossible];
+                return;
+            }
+
+            void (^fail)(NSString *, NSString *) = ^(NSString *state, NSString *message) {
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = state;
+                [selfRef appendLog:[NSString stringWithFormat:@"✗ %@", message]];
+                [selfRef showError:message];
+            };
+            if (!RKCaptureSucceeded(ldCapture)) {
+                fail(@"全部擦除预检失败：LD 异常",
+                     [NSString stringWithFormat:@"upgrade_tool LD 执行失败（代码 %d）。\n%@",
+                      [ldCapture[@"status"] intValue], ldCapture[@"output"] ?: @""]);
+                return;
+            }
+            [selfRef updateDevices:devices];
+            if (devices.count == 0) {
+                fail(@"全部擦除预检失败：没有设备", @"没有发现 Rockchip USB 设备。");
+                return;
+            }
+            if (devices.count > 1) {
+                fail(@"全部擦除预检失败：多台设备", @"检测到多台 Rockchip 设备。为防止误擦，请只保留一台设备连接。");
+                return;
+            }
+
+            NSDictionary *device = devices.firstObject;
+            NSString *vid = [device[@"vid"] lowercaseString];
+            NSString *mode = [device[@"mode"] lowercaseString];
+            if (![vid isEqualToString:@"0x2207"]) {
+                fail(@"全部擦除预检失败：VID 不匹配",
+                     [NSString stringWithFormat:@"当前设备 VID 为 %@，不是 Rockchip 0x2207，已阻止擦除。", device[@"vid"]]);
+                return;
+            }
+            if (![@[@"loader", @"maskrom"] containsObject:mode]) {
+                fail(@"全部擦除预检失败：设备模式不支持",
+                     [NSString stringWithFormat:@"全部擦除 eMMC 只接受 Loader 或能成功读取 Flash 的 MaskRom 设备。当前模式为 %@。", device[@"mode"]]);
+                return;
+            }
+            if (!RKDeviceHasUsableLocation(device)) {
+                fail(@"全部擦除预检失败：无 LocationID", @"未能获取可用的 LocationID，无法在确认后绑定同一台设备，已阻止擦除。");
+                return;
+            }
+
+            [selfRef appendLog:[NSString stringWithFormat:@"» upgrade_tool -s %@ RID（只读预检，已执行）", device[@"location"]]];
+            [selfRef appendLog:[NSString stringWithFormat:@"» upgrade_tool -s %@ RFI（只读预检 #1，已执行）", device[@"location"]]];
+            [selfRef appendLog:[NSString stringWithFormat:@"» upgrade_tool -s %@ RFI（只读预检 #2，已执行）", device[@"location"]]];
+
+            BOOL ridOK = ridCapture && RKCaptureSucceeded(ridCapture);
+            BOOL rfi1OK = rfiCapture1 && RKCaptureSucceeded(rfiCapture1);
+            BOOL rfi2OK = rfiCapture2 && RKCaptureSucceeded(rfiCapture2);
+            NSDictionary *flashInfo1 = rfi1OK ? RKParseFlashInfo(rfiCapture1[@"output"] ?: @"") : nil;
+            NSDictionary *flashInfo2 = rfi2OK ? RKParseFlashInfo(rfiCapture2[@"output"] ?: @"") : nil;
+            if (!ridOK || !flashInfo1 || !flashInfo2) {
+                NSString *message = [mode isEqualToString:@"maskrom"]
+                    ? @"当前 MaskRom 设备无法稳定读取 RID/RFI，可能是裸 MaskRom。请先点击“下载 Loader…”并选择与芯片、DDR 和 eMMC 匹配的 Loader，然后重试。"
+                    : @"无法连续两次读取有效的 Flash 精确扇区数，已阻止擦除。请检查 USB 连接和 Loader 是否匹配。";
+                fail(@"全部擦除预检失败：RID/RFI 不可用", message);
+                return;
+            }
+
+            NSString *storageEvidence = [NSString stringWithFormat:@"%@\n%@\n%@",
+                ridCapture[@"output"] ?: @"", rfiCapture1[@"output"] ?: @"", rfiCapture2[@"output"] ?: @""];
+            if (!RKOutputIndicatesEMMC(storageEvidence)) {
+                fail(@"全部擦除预检失败：不是 eMMC", @"RID/RFI 未能确认当前选中的存储为 eMMC。EL 全容量擦除只对 eMMC 用户区开放。");
+                return;
+            }
+
+            unsigned long long sectors1 = [flashInfo1[@"sectors"] unsignedLongLongValue];
+            unsigned long long sectors2 = [flashInfo2[@"sectors"] unsignedLongLongValue];
+            if (sectors1 == 0 || sectors1 != sectors2) {
+                fail(@"全部擦除预检失败：容量不一致",
+                     [NSString stringWithFormat:@"两次 RFI 返回的精确扇区数不一致（%@ / %@），可能存在连接或存储切换异常，已阻止擦除。",
+                      RKFormattedInteger(sectors1), RKFormattedInteger(sectors2)]);
+                return;
+            }
+            NSString *manufacturer1 = flashInfo1[@"manufacturer"];
+            NSString *manufacturer2 = flashInfo2[@"manufacturer"];
+            if (manufacturer1.length && manufacturer2.length && [manufacturer1 caseInsensitiveCompare:manufacturer2] != NSOrderedSame) {
+                fail(@"全部擦除预检失败：厂商信息不一致", @"两次 RFI 返回的 Flash 厂商信息不一致，已阻止擦除。");
+                return;
+            }
+            NSMutableDictionary *confirmedFlashInfo = [flashInfo2 mutableCopy];
+            if (!confirmedFlashInfo[@"manufacturer"] && manufacturer1.length) confirmedFlashInfo[@"manufacturer"] = manufacturer1;
+            [selfRef appendLog:[NSString stringWithFormat:@"✓ 只读预检通过：%@，LocationID=%@，eMMC，厂商=%@，精确扇区=%@（0x%llx），容量=%@。",
+                [selfRef displayName:device], device[@"location"], confirmedFlashInfo[@"manufacturer"] ?: @"未识别",
+                RKFormattedInteger(sectors1), sectors1, RKIECSizeForBytes([confirmedFlashInfo[@"bytes"] unsignedLongLongValue])]];
+
+            if (![selfRef confirmEMMCUserAreaEraseForDevice:device flashInfo:confirmedFlashInfo]) {
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = @"已取消全部擦除";
+                [selfRef appendLog:@"■ 用户取消全部擦除；未执行 EL。"];
+                return;
+            }
+
+            selfRef.operationLabel.stringValue = @"全部擦除：正在二次绑定设备与容量…";
+            [selfRef appendLog:@"用户已确认。执行最终只读校验：再次 LD，绑定同一 LocationID 后再执行 RID + RFI，存储必须仍为 eMMC 且精确扇区数不变。"];
+            [selfRef appendLog:@"» upgrade_tool LD（最终只读校验）"];
+
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                NSDictionary *finalLD = RKCapture(tool, @[@"LD"]);
+                NSArray *finalDevices = RKParseDevices(finalLD[@"output"] ?: @"");
+                NSDictionary *finalRID = nil;
+                NSDictionary *finalRFI = nil;
+                if (RKCaptureSucceeded(finalLD) && finalDevices.count == 1) {
+                    NSDictionary *finalDevice = finalDevices.firstObject;
+                    NSString *finalMode = [finalDevice[@"mode"] lowercaseString];
+                    BOOL supportedMode = [@[@"loader", @"maskrom"] containsObject:finalMode];
+                    BOOL unchangedMode = [finalMode isEqualToString:mode];
+                    if (supportedMode && unchangedMode && RKIsSameEraseTarget(device, finalDevice)) {
+                        NSString *finalLocation = finalDevice[@"location"];
+                        finalRID = RKCapture(tool, @[@"-s", finalLocation, @"RID"]);
+                        finalRFI = RKCapture(tool, @[@"-s", finalLocation, @"RFI"]);
+                    }
+                }
+
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    typeof(self) finalSelf = weakSelf;
+                    if (!finalSelf) return;
+                    finalSelf.pollInFlight = NO;
+                    if (finalSelf.terminating) {
+                        [finalSelf finishTerminationIfPossible];
+                        return;
+                    }
+                    [finalSelf updateDevices:finalDevices];
+                    if (finalRID) [finalSelf appendLog:[NSString stringWithFormat:@"» upgrade_tool -s %@ RID（最终只读校验，已执行）", device[@"location"]]];
+                    if (finalRFI) [finalSelf appendLog:[NSString stringWithFormat:@"» upgrade_tool -s %@ RFI（最终只读校验，已执行）", device[@"location"]]];
+                    if (!RKCaptureSucceeded(finalLD) || finalDevices.count != 1 ||
+                        !RKIsSameEraseTarget(device, finalDevices.firstObject) ||
+                        ![[finalDevices.firstObject[@"mode"] lowercaseString] isEqualToString:mode]) {
+                        finalSelf.operationLabel.stringValue = @"全部擦除已阻止：设备发生变化";
+                        NSString *message = @"确认后设备、LocationID 或设备模式发生变化，无法确认仍是同一块板，未执行 EL。请重新开始预检。";
+                        [finalSelf appendLog:[NSString stringWithFormat:@"✗ %@", message]];
+                        [finalSelf showError:message];
+                        return;
+                    }
+                    NSDictionary *finalInfo = RKCaptureSucceeded(finalRFI) ? RKParseFlashInfo(finalRFI[@"output"] ?: @"") : nil;
+                    unsigned long long finalSectors = [finalInfo[@"sectors"] unsignedLongLongValue];
+                    NSString *finalEvidence = [NSString stringWithFormat:@"%@\n%@", finalRID[@"output"] ?: @"", finalRFI[@"output"] ?: @""];
+                    if (!RKCaptureSucceeded(finalRID) || !finalInfo || finalSectors != sectors1 || !RKOutputIndicatesEMMC(finalEvidence)) {
+                        finalSelf.operationLabel.stringValue = @"全部擦除已阻止：存储信息变化";
+                        NSString *message = [mode isEqualToString:@"maskrom"] && !finalInfo
+                            ? @"最终 RFI 无法读取当前 MaskRom 设备。请先下载匹配的 Loader，未执行 EL。"
+                            : @"最终 RFI 返回的存储类型或精确扇区数与确认前不一致，未执行 EL。";
+                        [finalSelf appendLog:[NSString stringWithFormat:@"✗ %@", message]];
+                        [finalSelf showError:message];
+                        return;
+                    }
+
+                    NSString *eraseCount = [NSString stringWithFormat:@"0x%llx", sectors1];
+                    [finalSelf appendLog:[NSString stringWithFormat:@"✓ 最终校验通过：LocationID=%@，精确扇区=%@，即将擦除用户区 LBA 0..%@。",
+                        device[@"location"], RKFormattedInteger(sectors1), RKFormattedInteger(sectors1 - 1)]];
+                    [finalSelf appendLog:@"提示：EL 不包含 eMMC boot0、boot1 和 RPMB；完成后不会自动执行 UF。"];
+                    [finalSelf runOperation:@"全部擦除 eMMC 用户区"
+                                 arguments:@[@"-s", device[@"location"], @"EL", @"0", eraseCount]
+                                completion:^(NSString *output, BOOL success) {
+                        (void)output;
+                        [finalSelf appendLog:success
+                            ? @"全部擦除已完成；未自动执行 UF，请按需手动升级固件。"
+                            : @"全部擦除未成功；未执行 UF。"];
+                    }];
+                });
+            });
+        });
+    });
 }
 
 - (void)extractFirmware {
@@ -1110,7 +1390,7 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
             NSDictionary *device = fresh.firstObject;
             NSString *vid = [device[@"vid"] lowercaseString];
             NSString *mode = [device[@"mode"] lowercaseString];
-            NSString *command = [arguments.firstObject uppercaseString];
+            NSString *command = RKCommandNameFromArguments(arguments);
             if (![vid isEqualToString:@"0x2207"]) {
                 selfRef.operationLabel.stringValue = @"安全预检失败：VID 不匹配";
                 [selfRef showError:[NSString stringWithFormat:@"检测到的设备 VID 为 %@，不是 Rockchip 0x2207，已阻止操作。", device[@"vid"]]]; return;
@@ -1162,6 +1442,8 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
     NSURL *tool = self.toolURL;
     if (!tool) { [self showError:@"App 内置 upgrade_tool 缺失，请重新构建应用。"]; return; }
     if (self.runner.running || self.operationActive) { [self showError:@"已有操作正在运行，请等待完成或先取消。"]; return; }
+    NSString *operationCommand = RKCommandNameFromArguments(arguments);
+    if (!operationCommand.length) { [self showError:@"命令参数结构无效，已阻止执行。"]; return; }
     NSCharacterSet *forbidden = [NSCharacterSet characterSetWithCharactersInString:@"\r\n\t"];
     for (NSString *argument in arguments) {
         if ([argument rangeOfCharacterFromSet:forbidden].location != NSNotFound) {
@@ -1241,9 +1523,9 @@ static NSDictionary *RKCapture(NSURL *executable, NSArray<NSString *> *arguments
             if (!selfRef.operationActive || selfRef.operationGeneration != generation) return;
             [selfRef.progress stopAnimation:nil];
             selfRef.progress.indeterminate = NO;
-            NSString *command = [arguments.firstObject uppercaseString];
+            NSString *command = operationCommand;
             NSString *resultCommand = ([command isEqualToString:@"DI"] && [arguments containsObject:@"-p"]) ? @"DI -p" : command;
-            BOOL requiresExplicitSuccess = [@[@"UF", @"DI", @"DB", @"EF", @"UL"] containsObject:command];
+            BOOL requiresExplicitSuccess = [@[@"UF", @"DI", @"DB", @"EF", @"EL", @"UL"] containsObject:command];
             NSString *trustedVendorOutput = selfRef.vendorLogFollower.trustworthyForResult ? (selfRef.vendorOperationOutput ?: @"") : @"";
             NSString *combinedOutput = [NSString stringWithFormat:@"%@\n%@", output ?: @"", trustedVendorOutput];
             BOOL hasFailure = RKOutputContainsFailure(combinedOutput);

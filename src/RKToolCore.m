@@ -90,6 +90,91 @@ NSDictionary<NSString *, NSString *> *RKParseFirmwareFields(NSString *output) {
     return result;
 }
 
+BOOL RKIsValidLocationID(NSString *location) {
+    if (location.length == 0 || location.length > 8) return NO;
+    NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    if ([location rangeOfCharacterFromSet:hex.invertedSet].location != NSNotFound) return NO;
+    unsigned long long value = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:location];
+    return [scanner scanHexLongLong:&value] && scanner.isAtEnd && value <= UINT32_MAX;
+}
+
+NSString *RKCommandNameFromArguments(NSArray<NSString *> *arguments) {
+    if (arguments.count == 0) return @"";
+    NSUInteger index = 0;
+    if ([arguments.firstObject caseInsensitiveCompare:@"-s"] == NSOrderedSame) {
+        if (arguments.count < 3 || !RKIsValidLocationID(arguments[1])) return @"";
+        index = 2;
+    }
+    NSString *command = [arguments[index] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (command.length == 0 || [command hasPrefix:@"-"]) return @"";
+    return command.uppercaseString;
+}
+
+NSDictionary<NSString *, id> *RKParseFlashInfo(NSString *output) {
+    NSString *clean = RKStripANSI(output);
+    // The human-readable MB value is rounded by upgrade_tool.  The hexadecimal
+    // value is the exact number of 512-byte sectors and is what EL must use.
+    NSRegularExpression *sizeRegex = [NSRegularExpression regularExpressionWithPattern:
+        @"(?im)^\\s*Flash\\s+Size\\s*:\\s*([0-9]+)\\s*MB\\s*,\\s*value\\s*=\\s*0x([0-9a-f]+)\\s*$"
+        options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *match = [sizeRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
+    if (!match || match.numberOfRanges < 3) return nil;
+
+    NSString *sizeText = [clean substringWithRange:[match rangeAtIndex:1]];
+    NSString *sectorText = [clean substringWithRange:[match rangeAtIndex:2]];
+    if (sectorText.length == 0 || sectorText.length > 8) return nil;
+
+    unsigned long long sectors = 0;
+    NSScanner *hexScanner = [NSScanner scannerWithString:sectorText];
+    if (![hexScanner scanHexLongLong:&sectors] || !hexScanner.isAtEnd || sectors == 0 || sectors >= UINT32_MAX) return nil;
+
+    // A uint32 sector count cannot legitimately produce an excessively large
+    // MB field, so cap its textual length before converting as an extra guard.
+    if (sizeText.length == 0 || sizeText.length > 10) return nil;
+    unsigned long long sizeMB = 0;
+    NSScanner *decimalScanner = [NSScanner scannerWithString:sizeText];
+    if (![decimalScanner scanUnsignedLongLong:&sizeMB] || !decimalScanner.isAtEnd) return nil;
+    // upgrade_tool derives the displayed MB value from the raw 512-byte
+    // sector count.  Requiring the two fields to agree prevents a damaged or
+    // interleaved RFI line from authorizing a destructive operation.
+    if (sizeMB != sectors / 2048ULL) return nil;
+
+    NSMutableDictionary<NSString *, id> *result = [@{
+        @"sectors": @(sectors),
+        @"bytes": @(sectors * 512ULL),
+        @"sizeMB": @(sizeMB)
+    } mutableCopy];
+
+    NSRegularExpression *manufacturerRegex = [NSRegularExpression regularExpressionWithPattern:
+        @"(?im)^\\s*(?:Flash\\s+)?Manufacturer\\s*:\\s*([^,\\r\\n]+)"
+        options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *manufacturerMatch = [manufacturerRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
+    if (manufacturerMatch.numberOfRanges > 1) {
+        NSString *manufacturer = [[clean substringWithRange:[manufacturerMatch rangeAtIndex:1]]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (manufacturer.length) result[@"manufacturer"] = manufacturer;
+    }
+    return result;
+}
+
+BOOL RKOutputIndicatesEMMC(NSString *output) {
+    NSString *clean = RKStripANSI(output);
+    NSRegularExpression *nameRegex = [NSRegularExpression regularExpressionWithPattern:@"(?i)\\be\\s*-?\\s*mmc\\b" options:0 error:nil];
+    if ([nameRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)]) return YES;
+
+    // 45 4D 4D 43 is the ASCII signature "EMMC" returned by RID.  Accept
+    // optional 0x prefixes and normal byte separators, but not arbitrary text.
+    NSRegularExpression *idRegex = [NSRegularExpression regularExpressionWithPattern:
+        @"(?i)(?<![0-9a-f])(?:0x)?45(?:[\\s,:-]+)(?:0x)?4d(?:[\\s,:-]+)(?:0x)?4d(?:[\\s,:-]+)(?:0x)?43(?![0-9a-f])"
+        options:0 error:nil];
+    if ([idRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)]) return YES;
+
+    NSRegularExpression *compactIDRegex = [NSRegularExpression regularExpressionWithPattern:
+        @"(?i)(?<![0-9a-f])454d4d43(?![0-9a-f])" options:0 error:nil];
+    return [compactIDRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)] != nil;
+}
+
 static NSUInteger RKLastTokenLocation(NSString *text, NSArray<NSString *> *tokens) {
     NSUInteger latest = NSNotFound;
     for (NSString *token in tokens) {
@@ -103,7 +188,7 @@ BOOL RKOutputContainsSuccess(NSString *output) {
     NSString *lower = RKStripANSI(output).lowercaseString;
     NSArray<NSString *> *tokens = @[@"upgrade firmware ok.", @"upgrade firmware success", @"download firmware success",
                                     @"download image ok.", @"download parameter ok.", @"download boot ok.", @"download boot success",
-                                    @"erase flash ok.", @"erase flash success", @"upgrade loader ok."];
+                                    @"erase flash ok.", @"erase flash success", @"erase lba ok.", @"upgrade loader ok."];
     return RKLastTokenLocation(lower, tokens) != NSNotFound;
 }
 
@@ -111,7 +196,7 @@ BOOL RKOutputContainsFailure(NSString *output) {
     NSString *lower = RKStripANSI(output).lowercaseString;
     NSArray<NSString *> *successTokens = @[@"upgrade firmware ok.", @"upgrade firmware success", @"download firmware success",
                                            @"download image ok.", @"download parameter ok.", @"download boot ok.", @"download boot success",
-                                           @"erase flash ok.", @"erase flash success", @"upgrade loader ok."];
+                                           @"erase flash ok.", @"erase flash success", @"erase lba ok.", @"upgrade loader ok."];
     NSUInteger success = RKLastTokenLocation(lower, successTokens);
 
     NSUInteger failure = NSNotFound;
@@ -138,6 +223,7 @@ BOOL RKOutputIndicatesCommandSuccess(NSString *command, NSString *output) {
     if ([upper isEqualToString:@"EF"]) {
         return [lower containsString:@"erase flash ok."] || [lower containsString:@"erase flash success"];
     }
+    if ([upper isEqualToString:@"EL"]) return [lower containsString:@"erase lba ok."];
     if ([upper isEqualToString:@"UL"]) return [lower containsString:@"upgrade loader ok."];
     return !RKOutputContainsFailure(output);
 }
@@ -145,7 +231,7 @@ BOOL RKOutputIndicatesCommandSuccess(NSString *command, NSString *output) {
 BOOL RKOperationSucceeded(NSString *command, int status, NSString *output, BOOL cancelRequested) {
     if (cancelRequested || status != 0 || RKOutputContainsFailure(output)) return NO;
     NSString *upper = [[command uppercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    BOOL requiresExplicitSuccess = [@[@"UF", @"DI", @"DI -P", @"DB", @"EF", @"UL"] containsObject:upper];
+    BOOL requiresExplicitSuccess = [@[@"UF", @"DI", @"DI -P", @"DB", @"EF", @"EL", @"UL"] containsObject:upper];
     return !requiresExplicitSuccess || RKOutputIndicatesCommandSuccess(upper, output);
 }
 
