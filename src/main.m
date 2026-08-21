@@ -12,6 +12,30 @@ static NSColor *RKWindowsFace(void) { return [NSColor colorWithCalibratedWhite:0
 static NSColor *RKWindowsBorder(void) { return [NSColor colorWithCalibratedWhite:0.64 alpha:1]; }
 static NSColor *RKWindowsText(void) { return [NSColor colorWithCalibratedWhite:0.12 alpha:1]; }
 
+static NSString *RKApplicationVersion(void) {
+    id value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![value isKindOfClass:NSString.class]) return @"未知";
+    NSString *version = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return version.length ? version : @"未知";
+}
+
+static NSString *RKSafeDisplayFilename(NSURL *url) {
+    NSString *name = [url.lastPathComponent isKindOfClass:NSString.class] ? url.lastPathComponent : @"";
+    name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@"_"];
+    if (!name.length) name = @"parameter.txt";
+    if (name.length > 120) {
+        NSRange range = [name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 120)];
+        name = [[name substringWithRange:range] stringByAppendingString:@"…"];
+    }
+    return name;
+}
+
+static NSString *RKSafeDisplayPath(NSURL *url) {
+    NSString *path = [url.path isKindOfClass:NSString.class] ? url.path : @"";
+    path = [[path componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@"_"];
+    return path.length ? path : @"未知";
+}
+
 static NSFont *RKWindowsFont(CGFloat size, BOOL bold) {
     NSString *name = bold ? @"STSongti-SC-Bold" : @"STSongti-SC-Regular";
     return [NSFont fontWithName:name size:size] ?: (bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size]);
@@ -554,7 +578,6 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 @property(nonatomic) NSArray<NSDictionary *> *devices;
 @property(nonatomic) NSURL *firmwareURL;
 @property(nonatomic) BOOL firmwareValidated;
-@property(nonatomic) NSURL *downloadImageURL;
 
 @property(nonatomic) NSArray<NSButton *> *upgradeActionButtons;
 @property(nonatomic) NSArray<NSTextField *> *infoLabels;
@@ -566,18 +589,24 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 @property(nonatomic) NSTextField *noResetHelp;
 @property(nonatomic) NSTextField *upgradeTip;
 
-@property(nonatomic) NSPopUpButton *partitionPopup;
 @property(nonatomic) NSTextField *downloadSectionTitle;
-@property(nonatomic) NSTextField *downloadPartitionLabel;
-@property(nonatomic) NSTextField *downloadImageLabel;
-@property(nonatomic) NSTextField *downloadTableTitle;
-@property(nonatomic) NSTextField *downloadPath;
-@property(nonatomic) NSButton *downloadBrowse;
+@property(nonatomic) NSTextField *partitionSchemeLabel;
+@property(nonatomic) NSPopUpButton *partitionSchemePopup;
+@property(nonatomic) NSButton *partitionImportButton;
+@property(nonatomic) NSButton *partitionRenameButton;
+@property(nonatomic) NSButton *partitionDeleteButton;
+@property(nonatomic) NSTextField *partitionSourceLabel;
 @property(nonatomic) NSButton *downloadExecute;
+@property(nonatomic) NSButton *devicePartitionButton;
+@property(nonatomic) NSButton *partitionClearButton;
 @property(nonatomic) NSTableView *partitionTable;
 @property(nonatomic) NSScrollView *partitionScroll;
 @property(nonatomic) NSTextField *downloadWarning;
-@property(nonatomic) NSArray<NSArray<NSString *> *> *partitionRows;
+@property(nonatomic) NSMutableArray<NSMutableDictionary<NSString *, id> *> *partitionRows;
+@property(nonatomic) NSMutableArray<NSMutableDictionary<NSString *, id> *> *partitionSchemes;
+@property(nonatomic, copy) NSString *activePartitionSchemeID;
+@property(nonatomic) NSURL *activeParameterURL;
+@property(nonatomic) NSArray<NSDictionary<NSString *, id> *> *devicePartitionLayout;
 
 @property(nonatomic) NSTextField *advancedTitle;
 @property(nonatomic) NSArray<NSButton *> *advancedButtons;
@@ -592,13 +621,30 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
     if ((self = [super initWithWindow:window])) {
-        window.title = @"RKDevelopTool v0.1.0";
+        NSString *version = RKApplicationVersion();
+        window.title = [version isEqualToString:@"未知"]
+            ? @"RKDevelopTool"
+            : [NSString stringWithFormat:@"RKDevelopTool v%@", version];
         window.minSize = NSMakeSize(1020, 620);
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         window.delegate = self;
         [window center];
         _runner = [[RKToolRunner alloc] init];
         _devices = @[];
+        _partitionRows = [NSMutableArray array];
+        NSDictionary *library = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"PartitionTableSchemeLibrary"];
+        id schemaVersion = library[@"schemaVersion"];
+        BOOL supportedSchema = [schemaVersion isKindOfClass:NSNumber.class] &&
+            CFGetTypeID((__bridge CFTypeRef)schemaVersion) != CFBooleanGetTypeID() &&
+            [schemaVersion isEqualToNumber:@1];
+        NSArray *savedSchemes = supportedSchema && [library[@"schemes"] isKindOfClass:NSArray.class]
+            ? library[@"schemes"] : nil;
+        _partitionSchemes = [NSMutableArray array];
+        for (id value in savedSchemes ?: @[]) {
+            if (_partitionSchemes.count >= 64) break;
+            if ([value isKindOfClass:NSDictionary.class]) [_partitionSchemes addObject:[value mutableCopy]];
+        }
+        _activePartitionSchemeID = [library[@"activeSchemeID"] isKindOfClass:NSString.class] ? library[@"activeSchemeID"] : nil;
         [self buildInterface];
         [self startMonitoring];
     }
@@ -643,6 +689,7 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
     [self buildLogPanel];
     [self buildFooter];
     [self selectTabIndex:1];
+    if (self.activePartitionSchemeID.length) [self restoreActivePartitionScheme];
     [self layoutFrames];
 
     NSURL *tool = self.toolURL;
@@ -702,39 +749,33 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 
 - (NSView *)buildDownloadPage {
     NSView *page = [[NSView alloc] initWithFrame:NSZeroRect];
-    self.downloadSectionTitle = RKLabel(@"写入单个分区镜像", 14);
+    self.downloadSectionTitle = RKLabel(@"分区表与单分区烧录", 14);
     self.downloadSectionTitle.font = RKWindowsFont(14, YES);
     self.downloadSectionTitle.textColor = RKWindowsText();
-    self.downloadPartitionLabel = RKLabel(@"目标分区:", 13);
-    self.downloadImageLabel = RKLabel(@"镜像文件:", 13);
-    self.downloadTableTitle = RKLabel(@"分区与命令参数对照", 13);
-    for (NSTextField *label in @[self.downloadPartitionLabel, self.downloadImageLabel, self.downloadTableTitle]) {
-        label.font = RKWindowsFont(13, NO);
-        label.textColor = RKWindowsText();
-    }
-    self.partitionPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.partitionPopup addItemsWithTitles:@[@"Parameter (-p)", @"Boot (-b)", @"Kernel (-k)", @"System (-s)", @"Recovery (-r)", @"Misc (-m)", @"U-Boot (-u)", @"Trust (-t)", @"Resource (-re)"]];
-    self.partitionPopup.bezelStyle = NSBezelStyleRegularSquare;
-    self.partitionPopup.font = RKWindowsFont(13, NO);
-    self.partitionPopup.focusRingType = NSFocusRingTypeNone;
-    self.partitionPopup.target = self;
-    self.partitionPopup.action = @selector(partitionChanged:);
-    self.downloadPath = RKInput(@"选择单分区镜像");
-    self.downloadBrowse = RKWindowsButtonMake(@"浏览…", self, @selector(chooseDownloadImage:));
-    self.downloadExecute = RKWindowsButtonMake(@"执行", self, @selector(startDownloadImage:));
-    for (NSView *view in @[self.downloadSectionTitle, self.downloadPartitionLabel, self.downloadImageLabel, self.downloadTableTitle, self.partitionPopup, self.downloadPath, self.downloadBrowse, self.downloadExecute]) [page addSubview:view];
+    self.partitionSchemeLabel = RKLabel(@"分区表方案:", 13);
+    self.partitionSchemeLabel.font = RKWindowsFont(13, NO);
+    self.partitionSchemePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.partitionSchemePopup.bezelStyle = NSBezelStyleRegularSquare;
+    self.partitionSchemePopup.font = RKWindowsFont(13, NO);
+    self.partitionSchemePopup.focusRingType = NSFocusRingTypeNone;
+    self.partitionSchemePopup.target = self;
+    self.partitionSchemePopup.action = @selector(partitionSchemeChanged:);
+    self.partitionImportButton = RKWindowsButtonMake(@"导入 parameter.txt…", self, @selector(importPartitionTable:));
+    self.partitionRenameButton = RKWindowsButtonMake(@"重命名…", self, @selector(renamePartitionScheme:));
+    self.partitionDeleteButton = RKWindowsButtonMake(@"删除…", self, @selector(deletePartitionScheme:));
+    self.partitionSourceLabel = RKInput(@"尚未导入分区表");
+    self.downloadExecute = RKWindowsButtonMake(@"执行选中项", self, @selector(executeSelectedPartitionRows:));
+    self.devicePartitionButton = RKWindowsButtonMake(@"设备分区表", self, @selector(loadDevicePartitionTable:));
+    self.partitionClearButton = RKWindowsButtonMake(@"清空", self, @selector(clearPartitionRows:));
+    for (NSView *view in @[self.downloadSectionTitle, self.partitionSchemeLabel, self.partitionSchemePopup,
+                           self.partitionImportButton, self.partitionRenameButton, self.partitionDeleteButton,
+                           self.partitionSourceLabel, self.downloadExecute, self.devicePartitionButton,
+                           self.partitionClearButton]) [page addSubview:view];
 
-    self.partitionRows = @[
-        @[@"Parameter", @"分区参数（支持 .txt）", @"-p"], @[@"Boot", @"启动镜像", @"-b"],
-        @[@"Kernel", @"内核镜像", @"-k"], @[@"System", @"系统镜像", @"-s"],
-        @[@"Recovery", @"恢复镜像", @"-r"], @[@"Misc", @"杂项分区", @"-m"],
-        @[@"U-Boot", @"U-Boot 镜像", @"-u"], @[@"Trust", @"Trust 镜像", @"-t"],
-        @[@"Resource", @"资源镜像", @"-re"]
-    ];
     self.partitionTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
     self.partitionTable.dataSource = self;
     self.partitionTable.delegate = self;
-    self.partitionTable.rowHeight = 28;
+    self.partitionTable.rowHeight = 27;
     self.partitionTable.intercellSpacing = NSMakeSize(0, 0);
     self.partitionTable.gridStyleMask = NSTableViewSolidHorizontalGridLineMask | NSTableViewSolidVerticalGridLineMask;
     self.partitionTable.gridColor = [NSColor colorWithCalibratedWhite:0.80 alpha:1];
@@ -742,8 +783,10 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
     self.partitionTable.usesAlternatingRowBackgroundColors = NO;
     self.partitionTable.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
     self.partitionTable.target = self;
-    self.partitionTable.action = @selector(partitionRowSelected:);
-    NSArray *columns = @[@[@"check", @"序号", @48], @[@"name", @"名称", @130], @[@"desc", @"说明", @210], @[@"flag", @"参数", @72]];
+    self.partitionTable.doubleAction = @selector(partitionRowDoubleClicked:);
+    NSArray *columns = @[@[@"number", @"#", @38], @[@"selected", @"✓", @38],
+                         @[@"address", @"地址 (LBA)", @112], @[@"size", @"大小 (扇区)", @112],
+                         @[@"name", @"名字", @130], @[@"path", @"路径", @300], @[@"browse", @"…", @38]];
     for (NSArray *spec in columns) {
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:spec[0]];
         column.title = spec[1];
@@ -754,12 +797,15 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
     self.partitionScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     self.partitionScroll.borderType = NSBezelBorder;
     self.partitionScroll.hasVerticalScroller = YES;
+    self.partitionScroll.hasHorizontalScroller = YES;
+    self.partitionScroll.autohidesScrollers = NO;
     self.partitionScroll.documentView = self.partitionTable;
     [page addSubview:self.partitionScroll];
-    self.downloadWarning = [NSTextField wrappingLabelWithString:@"注意：单分区写入会直接覆盖目标分区。Loader 文件应在“高级功能 → 下载 Loader”中使用 DB 命令发送。整包 update.img 请使用“升级固件”。"];
+    self.downloadWarning = [NSTextField wrappingLabelWithString:@"写入前会绑定唯一 Loader 设备，并重新读取 PL 核对分区名、起始 LBA 和大小。Loader 与 Parameter 必须分别单独执行。"];
     self.downloadWarning.textColor = RKDanger();
     self.downloadWarning.font = RKWindowsFont(12, NO);
     [page addSubview:self.downloadWarning];
+    [self rebuildPartitionSchemePopup];
     return page;
 }
 
@@ -898,22 +944,26 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 
 - (void)layoutDownloadPage:(NSView *)page {
     CGFloat width = page.bounds.size.width, height = page.bounds.size.height;
-    CGFloat left = 18, labelWidth = 76;
+    CGFloat left = 18;
     self.downloadSectionTitle.frame = NSMakeRect(left, height - 34, width - 36, 20);
-    self.downloadPartitionLabel.frame = NSMakeRect(left, height - 69, labelWidth, 22);
-    self.partitionPopup.frame = NSMakeRect(left + labelWidth, height - 72, 205, 27);
-    self.downloadExecute.frame = NSMakeRect(width - 96, height - 73, 78, 29);
-    self.downloadImageLabel.frame = NSMakeRect(left, height - 105, labelWidth, 22);
-    self.downloadPath.frame = NSMakeRect(left + labelWidth, height - 108, MAX(190, width - left - labelWidth - 106), 28);
-    self.downloadBrowse.frame = NSMakeRect(width - 96, height - 109, 78, 29);
-    self.downloadTableTitle.frame = NSMakeRect(left, height - 140, width - 36, 20);
-    CGFloat tableTop = height - 146;
-    CGFloat desiredTableHeight = MIN(340, MAX(230, height - 190));
-    CGFloat tableBottom = MAX(78, tableTop - desiredTableHeight);
+    self.partitionSchemeLabel.frame = NSMakeRect(left, height - 68, 90, 22);
+    CGFloat deleteWidth = 70, renameWidth = 78, importWidth = 142;
+    CGFloat popupRight = width - left - importWidth - renameWidth - deleteWidth - 24;
+    self.partitionSchemePopup.frame = NSMakeRect(left + 92, height - 72, MAX(170, popupRight - left - 92), 28);
+    self.partitionImportButton.frame = NSMakeRect(width - left - importWidth - renameWidth - deleteWidth - 16, height - 72, importWidth, 29);
+    self.partitionRenameButton.frame = NSMakeRect(width - left - renameWidth - deleteWidth - 8, height - 72, renameWidth, 29);
+    self.partitionDeleteButton.frame = NSMakeRect(width - left - deleteWidth, height - 72, deleteWidth, 29);
+    self.partitionSourceLabel.frame = NSMakeRect(left, height - 108, width - 36, 27);
+    CGFloat tableTop = height - 116;
+    CGFloat tableBottom = 92;
     self.partitionScroll.frame = NSMakeRect(left, tableBottom, width - 36, tableTop - tableBottom);
-    self.downloadWarning.frame = NSMakeRect(left + 2, MAX(12, tableBottom - 58), width - 40, 48);
-    NSTableColumn *descriptionColumn = [self.partitionTable tableColumnWithIdentifier:@"desc"];
-    descriptionColumn.width = MAX(150, width - 48 - 130 - 72 - 58);
+    self.downloadExecute.frame = NSMakeRect(left, 54, 116, 29);
+    self.devicePartitionButton.frame = NSMakeRect(left + 126, 54, 116, 29);
+    self.partitionClearButton.frame = NSMakeRect(left + 252, 54, 78, 29);
+    self.downloadWarning.frame = NSMakeRect(left + 2, 10, width - 40, 36);
+    NSTableColumn *pathColumn = [self.partitionTable tableColumnWithIdentifier:@"path"];
+    CGFloat fixed = 38 + 38 + 112 + 112 + 130 + 38;
+    pathColumn.width = MAX(220, width - 36 - fixed - 12);
 }
 
 - (void)layoutAdvancedPage:(NSView *)page {
@@ -1029,43 +1079,922 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
     [self preflightAndRun:@"切换设备" arguments:@[@"SD"]];
 }
 
-- (void)chooseDownloadImage:(id)sender {
-    BOOL parameter = self.partitionPopup.indexOfSelectedItem == 0;
-    NSArray<NSString *> *types = parameter ? @[@"txt", @"img", @"bin"] : @[@"img", @"bin"];
-    NSString *title = parameter ? @"选择 Parameter 文件（.txt / .img / .bin）" : @"选择分区镜像";
-    NSURL *url = [self openFileWithTitle:title types:types];
+static const NSUInteger RKMaximumParameterTextBytes = 1024 * 1024;
+
+- (void)persistPartitionSchemes {
+    NSDictionary *library = @{ @"schemaVersion": @1,
+                               @"activeSchemeID": self.activePartitionSchemeID ?: @"",
+                               @"schemes": self.partitionSchemes ?: @[] };
+    [NSUserDefaults.standardUserDefaults setObject:library forKey:@"PartitionTableSchemeLibrary"];
+}
+
+- (NSMutableDictionary<NSString *, id> *)activePartitionScheme {
+    if (!self.activePartitionSchemeID.length) return nil;
+    for (NSMutableDictionary *scheme in self.partitionSchemes) {
+        if ([scheme[@"id"] isEqualToString:self.activePartitionSchemeID]) return scheme;
+    }
+    return nil;
+}
+
+- (BOOL)isValidPartitionScheme:(NSDictionary *)scheme {
+    if (![scheme isKindOfClass:NSDictionary.class]) return NO;
+    NSString *identifier = scheme[@"id"], *name = scheme[@"displayName"], *text = scheme[@"parameterText"];
+    if (![identifier isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:identifier]) return NO;
+    if (![name isKindOfClass:NSString.class] || !name.length || name.length > 80 ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        ![name isEqualToString:[name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]]) return NO;
+    if (![text isKindOfClass:NSString.class] || !text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > RKMaximumParameterTextBytes) return NO;
+    NSString *sourceFilename = scheme[@"sourceFilename"];
+    if (sourceFilename && (![sourceFilename isKindOfClass:NSString.class] || sourceFilename.length > 255 ||
+                           [sourceFilename rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)) return NO;
+    if (scheme[@"createdAt"] && ![scheme[@"createdAt"] isKindOfClass:NSNumber.class]) return NO;
+    if (scheme[@"updatedAt"] && ![scheme[@"updatedAt"] isKindOfClass:NSNumber.class]) return NO;
+    return RKParseParameterPartitions(text).count > 0;
+}
+
+- (NSString *)canonicalPartitionSchemeName:(NSString *)name {
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return trimmed.precomposedStringWithCanonicalMapping.lowercaseString;
+}
+
+- (void)rebuildPartitionSchemePopup {
+    if (!self.partitionSchemePopup) return;
+    NSMutableSet<NSString *> *identifiers = [NSMutableSet set], *names = [NSMutableSet set];
+    NSMutableArray<NSMutableDictionary<NSString *, id> *> *valid = [NSMutableArray array];
+    for (NSDictionary *scheme in self.partitionSchemes) {
+        if (valid.count >= 64) break;
+        NSString *identifier = scheme[@"id"];
+        NSString *canonicalName = [self canonicalPartitionSchemeName:scheme[@"displayName"] ?: @""];
+        if (![self isValidPartitionScheme:scheme] || [identifiers containsObject:identifier] || [names containsObject:canonicalName]) continue;
+        [identifiers addObject:identifier];
+        [names addObject:canonicalName];
+        [valid addObject:[scheme mutableCopy]];
+    }
+    self.partitionSchemes = valid;
+    if (self.activePartitionSchemeID.length && ![identifiers containsObject:self.activePartitionSchemeID]) self.activePartitionSchemeID = nil;
+    [self.partitionSchemePopup removeAllItems];
+    [self.partitionSchemePopup addItemWithTitle:@"选择已保存的分区表方案…"];
+    self.partitionSchemePopup.itemArray.firstObject.representedObject = @"";
+    NSInteger selected = 0;
+    for (NSMutableDictionary *scheme in self.partitionSchemes) {
+        [self.partitionSchemePopup addItemWithTitle:scheme[@"displayName"]];
+        NSMenuItem *item = self.partitionSchemePopup.itemArray.lastObject;
+        item.representedObject = scheme[@"id"];
+        if ([scheme[@"id"] isEqualToString:self.activePartitionSchemeID]) selected = self.partitionSchemePopup.numberOfItems - 1;
+    }
+    [self.partitionSchemePopup selectItemAtIndex:selected];
+    BOOL hasActive = selected > 0;
+    self.partitionRenameButton.enabled = hasActive;
+    self.partitionDeleteButton.enabled = hasActive;
+    [self persistPartitionSchemes];
+}
+
+- (NSString *)parameterTextAtURL:(NSURL *)url
+                        encoding:(NSString **)encodingName
+                           bytes:(NSUInteger *)byteCount
+                           error:(NSString **)message {
+    if (encodingName) *encodingName = nil;
+    if (byteCount) *byteCount = 0;
+    if (message) *message = nil;
+
+    NSError *error = nil;
+    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:&error];
+    unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
+    if (byteCount && !error && size <= NSUIntegerMax) *byteCount = (NSUInteger)size;
+    if (error || size == 0 || size > RKMaximumParameterTextBytes) {
+        if (message) *message = size > RKMaximumParameterTextBytes ? @"parameter.txt 超过 1 MiB 安全上限。" : @"parameter.txt 不存在、不可读或为空。";
+        return nil;
+    }
+    if ([url.lastPathComponent hasPrefix:@"._"]) {
+        if (encodingName) *encodingName = @"AppleDouble 元数据（非文本）";
+        if (message) *message = @"选到了 macOS 元数据伴随文件，请选择不带 “._” 的 parameter.txt。";
+        return nil;
+    }
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&error];
+    if (!data || error) {
+        if (message) *message = error
+            ? [NSString stringWithFormat:@"无法读取 parameter.txt（系统错误代码 %ld）。", (long)error.code]
+            : @"无法读取 parameter.txt。";
+        return nil;
+    }
+    if (byteCount) *byteCount = data.length;
+    if (data.length == 0 || data.length > RKMaximumParameterTextBytes) {
+        if (message) *message = data.length > RKMaximumParameterTextBytes
+            ? @"读取后发现 parameter.txt 超过 1 MiB 安全上限，已拒绝导入。"
+            : @"parameter.txt 为空。";
+        return nil;
+    }
+
+    const unsigned char *bytes = data.bytes;
+    if (data.length >= 4) {
+        uint32_t magic = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+                         ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+        if (magic == 0x00051607U || magic == 0x00051600U) {
+            if (encodingName) *encodingName = magic == 0x00051607U
+                ? @"AppleDouble 元数据（非文本）"
+                : @"AppleSingle 元数据（非文本）";
+            if (message) *message = @"选到了 macOS 元数据伴随文件，请选择不带 “._” 的 parameter.txt。";
+            return nil;
+        }
+    }
+    NSUInteger offset = 0;
+    NSStringEncoding encoding = NSUTF8StringEncoding;
+    NSString *detectedEncoding = nil;
+    if (data.length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) {
+        offset = 3;
+        detectedEncoding = @"UTF-8 (BOM)";
+    } else if (data.length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
+        offset = 2;
+        encoding = NSUTF16LittleEndianStringEncoding;
+        detectedEncoding = @"UTF-16 LE (BOM)";
+    } else if (data.length >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff) {
+        offset = 2;
+        encoding = NSUTF16BigEndianStringEncoding;
+        detectedEncoding = @"UTF-16 BE (BOM)";
+    }
+
+    NSData *payload = offset ? [data subdataWithRange:NSMakeRange(offset, data.length - offset)] : data;
+    NSString *text = nil;
+    if (detectedEncoding) {
+        text = [[NSString alloc] initWithData:payload encoding:encoding];
+    } else {
+        text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (text) {
+            BOOL isASCII = YES;
+            for (NSUInteger index = 0; index < data.length; index++) {
+                if (bytes[index] >= 0x80) { isASCII = NO; break; }
+            }
+            detectedEncoding = isASCII ? @"UTF-8 / ASCII" : @"UTF-8";
+        }
+    }
+    if (!text && !detectedEncoding) {
+        NSStringEncoding gb18030 = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+        text = [[NSString alloc] initWithData:data encoding:gb18030];
+        if (text) detectedEncoding = @"GB18030";
+    }
+    if (encodingName) *encodingName = detectedEncoding;
+    if (!text.length) {
+        if (message) *message = detectedEncoding
+            ? [NSString stringWithFormat:@"parameter.txt 使用了 %@ 标记，但文本内容无法解码或为空。", detectedEncoding]
+            : @"parameter.txt 文本编码无法识别（已尝试 UTF-8 和 GB18030）。";
+        return nil;
+    }
+    unichar nulCharacter = 0;
+    NSString *nulString = [NSString stringWithCharacters:&nulCharacter length:1];
+    if ([text rangeOfString:nulString].location != NSNotFound) {
+        if (message) *message = @"parameter.txt 解码后包含 NUL 字符，可能不是有效文本文件，已拒绝导入。";
+        return nil;
+    }
+    return text;
+}
+
+- (NSString *)defaultSchemeNameForText:(NSString *)text sourceURL:(NSURL *)url {
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"(?im)^\\s*MACHINE_MODEL\\s*:\\s*([^\\r\\n]+)" options:0 error:nil];
+    NSTextCheckingResult *match = [regex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (match.numberOfRanges > 1) {
+        NSString *model = [[text substringWithRange:[match rangeAtIndex:1]] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (model.length) return [model substringToIndex:MIN((NSUInteger)80, model.length)];
+    }
+    NSString *base = url.URLByDeletingPathExtension.lastPathComponent;
+    return ([base caseInsensitiveCompare:@"parameter"] == NSOrderedSame || !base.length) ? @"新分区表方案" : base;
+}
+
+- (BOOL)partitionSchemeNameExists:(NSString *)name excludingID:(NSString *)excludedID {
+    NSString *wanted = [self canonicalPartitionSchemeName:name];
+    for (NSDictionary *scheme in self.partitionSchemes) {
+        if (excludedID.length && [scheme[@"id"] isEqualToString:excludedID]) continue;
+        if ([[self canonicalPartitionSchemeName:scheme[@"displayName"]] isEqualToString:wanted]) return YES;
+    }
+    return NO;
+}
+
+- (NSString *)promptForSchemeName:(NSString *)suggested excludingID:(NSString *)excludedID title:(NSString *)title {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = title;
+    alert.informativeText = @"方案名称用于下次直接恢复这份 parameter 内容，不依赖原文件路径。";
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 24)];
+    input.stringValue = suggested ?: @"";
+    alert.accessoryView = input;
+    [alert addButtonWithTitle:@"保存"];
+    [alert addButtonWithTitle:@"取消"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return nil;
+    NSString *name = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length || name.length > 80 || [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+        [self showError:@"方案名称必须为 1–80 个字符，且不能包含控制字符。"]; return nil;
+    }
+    if ([self partitionSchemeNameExists:name excludingID:excludedID]) { [self showError:@"已存在同名方案（名称不区分大小写）。"]; return nil; }
+    return name;
+}
+
+- (NSURL *)parameterDirectoryURLForSchemeID:(NSString *)identifier {
+    if (![[NSUUID alloc] initWithUUIDString:identifier ?: @""]) return nil;
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    return [[[support URLByAppendingPathComponent:@"RKDevelopTool" isDirectory:YES]
+             URLByAppendingPathComponent:@"PartitionSchemes" isDirectory:YES]
+            URLByAppendingPathComponent:identifier isDirectory:YES];
+}
+
+- (NSURL *)materializedParameterURLForScheme:(NSDictionary *)scheme {
+    if (![self isValidPartitionScheme:scheme]) return nil;
+    NSURL *directory = [self parameterDirectoryURLForSchemeID:scheme[@"id"]];
+    if (!directory) return nil;
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:&error]) return nil;
+    NSURL *url = [directory URLByAppendingPathComponent:@"parameter.txt" isDirectory:NO];
+    NSData *data = [scheme[@"parameterText"] dataUsingEncoding:NSUTF8StringEncoding];
+    if (![data writeToURL:url options:NSDataWritingAtomic error:&error]) return nil;
+    return url;
+}
+
+- (NSURL *)autoImageForName:(NSString *)name kind:(NSString *)kind directory:(NSURL *)directory {
+    if (!directory) return nil;
+    NSArray<NSURL *> *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:directory includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    NSMutableDictionary<NSString *, NSURL *> *byName = [NSMutableDictionary dictionary];
+    for (NSURL *file in files) if (file.lastPathComponent.length) byName[file.lastPathComponent.lowercaseString] = file;
+    if ([kind isEqualToString:@"loader"]) {
+        NSMutableArray<NSURL *> *exactMatches = [NSMutableArray array];
+        for (NSURL *file in files) if ([file.lastPathComponent caseInsensitiveCompare:@"MiniLoaderAll.bin"] == NSOrderedSame) [exactMatches addObject:file];
+        return exactMatches.count == 1 ? exactMatches.firstObject : nil;
+    }
+    NSMutableArray<NSString *> *bases = [NSMutableArray arrayWithObject:name.lowercaseString];
+    if ([name.lowercaseString hasSuffix:@"_a"] || [name.lowercaseString hasSuffix:@"_b"]) [bases addObject:[name substringToIndex:name.length - 2].lowercaseString];
+    for (NSString *base in bases) {
+        for (NSString *extension in @[@"img", @"bin"]) {
+            NSURL *candidate = byName[[NSString stringWithFormat:@"%@.%@", base, extension]];
+            if (candidate) return candidate;
+        }
+    }
+    return nil;
+}
+
+- (void)installPartitionRowsFromLayout:(NSArray<NSDictionary<NSString *, id> *> *)layout
+                           parameterURL:(NSURL *)parameterURL
+                       sourceDirectory:(NSURL *)sourceDirectory
+                            sourceText:(NSString *)sourceText {
+    [self.partitionRows removeAllObjects];
+    NSURL *loader = [self autoImageForName:@"Loader" kind:@"loader" directory:sourceDirectory];
+    [self.partitionRows addObject:[@{ @"kind": @"loader", @"selected": @NO, @"name": @"Loader",
+                                      @"path": loader.path ?: @"" } mutableCopy]];
+    if (parameterURL) {
+        [self.partitionRows addObject:[@{ @"kind": @"parameter", @"selected": @NO, @"name": @"Parameter",
+                                          @"path": parameterURL.path ?: @"" } mutableCopy]];
+    }
+    for (NSDictionary *partition in layout) {
+        NSString *name = partition[@"name"];
+        NSNumber *partitionSize = partition[@"size"] ?: @0;
+        BOOL grow = [partition[@"grow"] boolValue] || partitionSize.unsignedLongLongValue == UINT32_MAX;
+        NSURL *image = [self autoImageForName:name kind:@"partition" directory:sourceDirectory];
+        [self.partitionRows addObject:[@{ @"kind": @"partition", @"selected": @NO,
+                                          @"name": name ?: @"", @"start": partition[@"start"] ?: @0,
+                                          @"size": partitionSize, @"grow": @(grow),
+                                          @"path": image.path ?: @"", @"layout": partition } mutableCopy]];
+    }
+    self.partitionSourceLabel.stringValue = sourceText ?: @"";
+    [self.partitionTable reloadData];
+}
+
+- (void)invalidatePartitionWorkspace {
+    [self.partitionRows removeAllObjects];
+    self.activeParameterURL = nil;
+    self.devicePartitionLayout = nil;
+    self.partitionSourceLabel.stringValue = @"";
+    [self.partitionTable reloadData];
+}
+
+- (BOOL)partitionWorkspaceIsBusy {
+    return self.terminating || self.pollInFlight || self.operationActive || self.runner.running;
+}
+
+- (BOOL)rejectBusyPartitionWorkspaceChange {
+    if (![self partitionWorkspaceIsBusy]) return NO;
+    [self showError:@"当前正在检测设备、校验分区表或执行烧录，不能切换方案、修改勾选或替换文件。"];
+    return YES;
+}
+
+- (void)restoreActivePartitionScheme {
+    NSMutableDictionary *scheme = [self activePartitionScheme];
+    if (!scheme || ![self isValidPartitionScheme:scheme]) {
+        [self invalidatePartitionWorkspace];
+        self.activePartitionSchemeID = nil;
+        [self rebuildPartitionSchemePopup];
+        return;
+    }
+    NSArray *layout = RKParseParameterPartitions(scheme[@"parameterText"]);
+    NSURL *parameterURL = layout.count ? [self materializedParameterURLForScheme:scheme] : nil;
+    if (!layout.count || !parameterURL) {
+        [self invalidatePartitionWorkspace];
+        [self showError:@"已保存方案的 parameter 内容无法解析或复制，已拒绝加载。"];
+        self.activePartitionSchemeID = nil;
+        [self rebuildPartitionSchemePopup];
+        return;
+    }
+    self.activeParameterURL = parameterURL;
+    self.devicePartitionLayout = nil;
+    NSString *source = [NSString stringWithFormat:@"方案：%@    原文件：%@    已从内置副本恢复",
+                        scheme[@"displayName"], scheme[@"sourceFilename"] ?: @"parameter.txt"];
+    [self installPartitionRowsFromLayout:layout parameterURL:parameterURL sourceDirectory:nil sourceText:source];
+    [self appendLog:[NSString stringWithFormat:@"已加载分区表方案“%@”，共 %ld 个分区。", scheme[@"displayName"], (long)layout.count]];
+}
+
+- (void)partitionSchemeChanged:(id)sender {
+    (void)sender;
+    if ([self rejectBusyPartitionWorkspaceChange]) { [self rebuildPartitionSchemePopup]; return; }
+    NSString *identifier = self.partitionSchemePopup.selectedItem.representedObject;
+    [self invalidatePartitionWorkspace];
+    self.activePartitionSchemeID = identifier.length ? identifier : nil;
+    [self persistPartitionSchemes];
+    [self rebuildPartitionSchemePopup];
+    if (self.activePartitionSchemeID) [self restoreActivePartitionScheme];
+    else [self clearPartitionRows:nil];
+}
+
+- (void)importPartitionTable:(id)sender {
+    (void)sender;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    if (self.partitionSchemes.count >= 64) { [self showError:@"分区表方案库最多保存 64 个方案，请先删除不再使用的方案。"]; return; }
+    NSURL *url = [self openFileWithTitle:@"导入 Rockchip parameter.txt" types:@[@"txt"]];
     if (!url) return;
+    NSString *filename = RKSafeDisplayFilename(url);
+    NSString *displayPath = RKSafeDisplayPath(url);
+    NSString *errorMessage = nil;
+    NSString *encodingName = nil;
+    NSUInteger byteCount = 0;
+    NSString *text = [self parameterTextAtURL:url encoding:&encodingName bytes:&byteCount error:&errorMessage];
+    NSString *byteDescription = [NSString stringWithFormat:@"%lu 字节", (unsigned long)byteCount];
+    NSString *displayEncoding = encodingName ?: @"未识别";
+    if (!text) {
+        NSString *reason = errorMessage ?: @"无法读取或解码 parameter.txt。";
+        [self appendLog:[NSString stringWithFormat:@"分区表文件读取失败：%@（%@，编码：%@）。", filename, byteDescription, displayEncoding]];
+        [self showError:[NSString stringWithFormat:@"路径：%@\nApp 版本：%@\n大小：%@\n编码：%@\n\n原因：%@",
+                         displayPath, RKApplicationVersion(), byteDescription, displayEncoding, reason]];
+        return;
+    }
+    [self appendLog:[NSString stringWithFormat:@"已读取分区表文件：%@（%@，编码：%@）。", filename, byteDescription, displayEncoding]];
+    NSString *parseError = nil;
+    NSArray *layout = RKParseParameterPartitionsWithError(text, &parseError);
+    if (!layout.count) {
+        NSString *reason = parseError ?: @"parameter.txt 中未解析到合法的 CMDLINE 分区表。";
+        [self appendLog:[NSString stringWithFormat:@"分区表解析失败：%@", reason]];
+        [self showError:[NSString stringWithFormat:@"路径：%@\nApp 版本：%@\n大小：%@\n编码：%@\n\n解析原因：%@",
+                         displayPath, RKApplicationVersion(), byteDescription, displayEncoding, reason]];
+        return;
+    }
+    NSString *name = [self promptForSchemeName:[self defaultSchemeNameForText:text sourceURL:url] excludingID:nil title:@"保存分区表方案"];
+    if (!name) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    [self invalidatePartitionWorkspace];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableDictionary *scheme = [@{ @"id": NSUUID.UUID.UUIDString,
+                                       @"displayName": name,
+                                       @"sourceFilename": url.lastPathComponent ?: @"parameter.txt",
+                                       @"parameterText": text,
+                                       @"createdAt": @(now), @"updatedAt": @(now) } mutableCopy];
+    [self.partitionSchemes addObject:scheme];
+    self.activePartitionSchemeID = scheme[@"id"];
+    [self persistPartitionSchemes];
+    [self rebuildPartitionSchemePopup];
+    NSURL *copiedParameterURL = [self materializedParameterURLForScheme:scheme];
+    if (!copiedParameterURL) {
+        [self.partitionSchemes removeObject:scheme];
+        self.activePartitionSchemeID = nil;
+        [self persistPartitionSchemes];
+        [self rebuildPartitionSchemePopup];
+        [self invalidatePartitionWorkspace];
+        [self showError:@"无法在 Application Support 中保存 parameter 副本，已取消导入。"];
+        return;
+    }
+    self.activeParameterURL = copiedParameterURL;
+    self.devicePartitionLayout = nil;
+    [self installPartitionRowsFromLayout:layout parameterURL:copiedParameterURL sourceDirectory:url.URLByDeletingLastPathComponent
+                              sourceText:[NSString stringWithFormat:@"方案：%@    来源：%@", name, url.lastPathComponent]];
+    [self appendLog:[NSString stringWithFormat:@"已导入并保存分区表方案“%@”：%ld 个分区。", name, (long)layout.count]];
+}
+
+- (void)renamePartitionScheme:(id)sender {
+    (void)sender;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    NSMutableDictionary *scheme = [self activePartitionScheme];
+    if (!scheme) return;
+    NSString *name = [self promptForSchemeName:scheme[@"displayName"] excludingID:scheme[@"id"] title:@"重命名分区表方案"];
+    if (!name) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    [self invalidatePartitionWorkspace];
+    scheme[@"displayName"] = name;
+    scheme[@"updatedAt"] = @(NSDate.date.timeIntervalSince1970);
+    [self persistPartitionSchemes];
+    [self rebuildPartitionSchemePopup];
+    [self restoreActivePartitionScheme];
+}
+
+- (void)deletePartitionScheme:(id)sender {
+    (void)sender;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    NSMutableDictionary *scheme = [self activePartitionScheme];
+    if (!scheme) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithFormat:@"删除分区表方案“%@”？", scheme[@"displayName"]];
+    alert.informativeText = @"保存的 parameter 副本和当前选择将从方案库移除，不会删除原始文件。";
+    NSButton *cancel = [alert addButtonWithTitle:@"取消（默认）"];
+    [alert addButtonWithTitle:@"删除"];
+    cancel.keyEquivalent = @"\r";
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    NSURL *derivedDirectory = [self parameterDirectoryURLForSchemeID:scheme[@"id"]];
+    NSError *cleanupError = nil;
+    if (derivedDirectory && [NSFileManager.defaultManager fileExistsAtPath:derivedDirectory.path] &&
+        ![NSFileManager.defaultManager removeItemAtURL:derivedDirectory error:&cleanupError]) {
+        [self appendLog:[NSString stringWithFormat:@"警告：方案记录已删除，但 Application Support 中的派生副本清理失败：%@", cleanupError.localizedDescription]];
+    }
+    [self.partitionSchemes removeObject:scheme];
+    self.activePartitionSchemeID = nil;
+    [self persistPartitionSchemes];
+    [self rebuildPartitionSchemePopup];
+    [self clearPartitionRows:nil];
+    [self appendLog:@"已从方案库删除分区表方案（原始 parameter.txt 未删除）。"];
+}
+
+- (void)clearPartitionRows:(id)sender {
+    (void)sender;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    [self invalidatePartitionWorkspace];
+    self.activePartitionSchemeID = nil;
+    [self persistPartitionSchemes];
+    [self rebuildPartitionSchemePopup];
+}
+
+- (void)partitionSelectionChanged:(NSButton *)sender {
+    NSInteger row = sender.tag;
+    if (row < 0 || row >= (NSInteger)self.partitionRows.count) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) {
+        sender.state = [self.partitionRows[(NSUInteger)row][@"selected"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        return;
+    }
+    self.partitionRows[(NSUInteger)row][@"selected"] = @(sender.state == NSControlStateValueOn);
+}
+
+- (void)chooseImageForPartitionRow:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.partitionRows.count) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
+    NSMutableDictionary *entry = self.partitionRows[(NSUInteger)row];
+    NSString *kind = entry[@"kind"];
+    if ([kind isEqualToString:@"parameter"]) { [self importPartitionTable:nil]; return; }
+    BOOL loader = [kind isEqualToString:@"loader"];
+    NSURL *url = [self openFileWithTitle:(loader ? @"选择 MiniLoaderAll.bin" : [NSString stringWithFormat:@"选择 %@ 分区镜像", entry[@"name"]])
+                                      types:(loader ? @[@"bin", @"img"] : @[@"img", @"bin"] )];
+    if (!url) return;
+    if ([self rejectBusyPartitionWorkspaceChange]) return;
     NSString *fileError = nil;
     if (![self validateReadableFile:url error:&fileError]) { [self showError:fileError]; return; }
-    self.downloadImageURL = url;
-    self.downloadPath.stringValue = url.path;
+    entry[@"path"] = url.path;
+    [self.partitionTable reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row]
+                                   columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.partitionTable.numberOfColumns)]];
 }
 
-- (void)startDownloadImage:(id)sender {
-    if (!self.downloadImageURL) { [self chooseDownloadImage:nil]; return; }
-    NSString *fileError = nil;
-    if (![self validateReadableFile:self.downloadImageURL error:&fileError]) { [self showError:fileError]; return; }
-    NSArray *flags = @[@"-p", @"-b", @"-k", @"-s", @"-r", @"-m", @"-u", @"-t", @"-re"];
-    NSInteger selected = self.partitionPopup.indexOfSelectedItem;
-    if (selected < 0 || selected >= (NSInteger)flags.count) { [self showError:@"目标分区参数无效。"]; return; }
-    NSString *flag = flags[(NSUInteger)selected];
-    if (![self confirmTitle:@"确认写入分区镜像？" message:[NSString stringWithFormat:@"即将执行 DI %@ %@。错误的分区镜像可能导致设备无法启动。", flag, self.downloadImageURL.lastPathComponent] action:@"开始写入" critical:NO]) return;
-    [self preflightAndRun:@"写入分区镜像" arguments:@[@"DI", flag, self.downloadImageURL.path]];
+- (void)partitionBrowseClicked:(NSButton *)sender { [self chooseImageForPartitionRow:sender.tag]; }
+- (void)partitionRowDoubleClicked:(NSTableView *)table {
+    if (table.clickedRow >= 0) [self chooseImageForPartitionRow:table.clickedRow];
 }
 
-- (void)partitionChanged:(id)sender {
+- (NSString *)uniqueLoaderDeviceErrorForCapture:(NSDictionary *)capture devices:(NSArray<NSDictionary *> *)devices allowMaskRom:(BOOL)allowMaskRom {
+    if (!RKCaptureSucceeded(capture)) return [NSString stringWithFormat:@"upgrade_tool LD 执行失败（代码 %d）。\n%@", [capture[@"status"] intValue], capture[@"output"] ?: @""];
+    if (devices.count == 0) return @"没有发现 Rockchip USB 设备。";
+    if (devices.count > 1) return @"检测到多台设备。为防止误烧，请只保留一台设备连接。";
+    NSDictionary *device = devices.firstObject;
+    if (![[device[@"vid"] lowercaseString] isEqualToString:@"0x2207"]) return @"当前设备 VID 不是 Rockchip 0x2207。";
+    NSString *mode = [device[@"mode"] lowercaseString];
+    if (allowMaskRom ? ![mode isEqualToString:@"maskrom"] : ![mode isEqualToString:@"loader"])
+        return allowMaskRom ? @"下载 Loader（DB）只允许在 MaskRom 模式单独执行。"
+                            : @"分区表读取、Parameter 与单分区烧录都需要 Loader 模式。";
+    if (!RKDeviceHasUsableLocation(device)) return @"未获取到可用 LocationID，无法绑定目标设备。";
+    return nil;
+}
+
+- (void)loadDevicePartitionTable:(id)sender {
     (void)sender;
-    self.downloadImageURL = nil;
-    self.downloadPath.stringValue = @"";
-    [self.partitionTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)MAX(0, self.partitionPopup.indexOfSelectedItem)] byExtendingSelection:NO];
+    if (self.terminating || self.runner.running || self.operationActive || self.pollInFlight) {
+        [self showError:@"当前有设备检测或烧录操作正在运行，请稍后重试。"];
+        return;
+    }
+    NSURL *tool = self.toolURL;
+    if (!tool) { [self showError:@"App 内置 upgrade_tool 缺失，请重新构建应用。"]; return; }
+    self.pollInFlight = YES;
+    self.operationLabel.stringValue = @"正在读取设备分区表…";
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *ld = RKCapture(tool, @[@"LD"]);
+        NSArray *devices = RKParseDevices(ld[@"output"] ?: @"");
+        NSDictionary *pl = nil;
+        if (RKCaptureSucceeded(ld) && devices.count == 1) {
+            NSDictionary *device = devices.firstObject;
+            if ([[device[@"mode"] lowercaseString] isEqualToString:@"loader"] && RKDeviceHasUsableLocation(device))
+                pl = RKCapture(tool, @[@"-s", device[@"location"], @"PL"]);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) selfRef = weakSelf;
+            if (!selfRef) return;
+            selfRef.pollInFlight = NO;
+            if (selfRef.terminating) { [selfRef finishTerminationIfPossible]; return; }
+            [selfRef updateDevices:devices];
+            NSString *deviceError = [selfRef uniqueLoaderDeviceErrorForCapture:ld devices:devices allowMaskRom:NO];
+            NSArray *layout = RKCaptureSucceeded(pl) ? RKParsePartitionList(pl[@"output"] ?: @"") : nil;
+            if (deviceError || !layout.count) {
+                selfRef.operationLabel.stringValue = @"读取设备分区表失败";
+                [selfRef showError:deviceError ?: [NSString stringWithFormat:@"设备 PL 未返回可解析的分区表。\n%@", pl[@"output"] ?: @""]];
+                return;
+            }
+            NSDictionary *device = devices.firstObject;
+            selfRef.activePartitionSchemeID = nil;
+            [selfRef persistPartitionSchemes];
+            [selfRef rebuildPartitionSchemePopup];
+            selfRef.activeParameterURL = nil;
+            selfRef.devicePartitionLayout = layout;
+            [selfRef installPartitionRowsFromLayout:layout parameterURL:nil sourceDirectory:nil
+                                         sourceText:[NSString stringWithFormat:@"来自设备 PL：%@    LocationID=%@", [selfRef displayName:device], device[@"location"]]];
+            selfRef.operationLabel.stringValue = @"已读取设备分区表";
+            [selfRef appendLog:[NSString stringWithFormat:@"已绑定 LocationID=%@ 读取 PL，共 %ld 个分区。", device[@"location"], (long)layout.count]];
+        });
+    });
 }
 
-- (void)partitionRowSelected:(NSTableView *)table {
-    NSInteger row = table.selectedRow;
-    if (row < 0 || row >= self.partitionPopup.numberOfItems) return;
-    [self.partitionPopup selectItemAtIndex:row];
-    self.downloadImageURL = nil;
-    self.downloadPath.stringValue = @"";
+- (NSDictionary *)devicePartitionMatchingRow:(NSDictionary *)row inLayout:(NSArray<NSDictionary *> *)layout {
+    NSString *name = row[@"name"];
+    for (NSDictionary *partition in layout) if ([partition[@"name"] isEqualToString:name]) return partition;
+    return nil;
+}
+
+- (BOOL)partitionRow:(NSDictionary *)row matchesDeviceLayout:(NSArray<NSDictionary *> *)layout {
+    NSDictionary *actual = [self devicePartitionMatchingRow:row inLayout:layout];
+    if (!actual) return NO;
+    if ([row[@"start"] unsignedLongLongValue] != [actual[@"start"] unsignedLongLongValue]) return NO;
+    if (![row[@"grow"] boolValue] && [row[@"size"] unsignedLongLongValue] != [actual[@"size"] unsignedLongLongValue]) return NO;
+    return [actual[@"size"] unsignedLongLongValue] > 0;
+}
+
+- (BOOL)confirmPartitionRows:(NSArray<NSDictionary *> *)rows
+                      device:(NSDictionary *)device
+                deviceLayout:(NSArray<NSDictionary *> *)layout
+          schemeFullMismatch:(BOOL)schemeFullMismatch {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSDictionary *row in rows) {
+        NSString *kind = row[@"kind"], *detail = nil;
+        if ([kind isEqualToString:@"loader"]) detail = @"Loader（DB）";
+        else if ([kind isEqualToString:@"parameter"]) detail = @"Parameter（DI -p，会更改分区表）";
+        else {
+            NSDictionary *actual = [self devicePartitionMatchingRow:row inLayout:layout];
+            unsigned long long start = row[@"verifiedDeviceStart"] ? [row[@"verifiedDeviceStart"] unsignedLongLongValue] : [actual[@"start"] unsignedLongLongValue];
+            unsigned long long size = row[@"verifiedDeviceSize"] ? [row[@"verifiedDeviceSize"] unsignedLongLongValue] : [actual[@"size"] unsignedLongLongValue];
+            detail = [NSString stringWithFormat:@"%@  LBA %@..%@  共 %@ 扇区",
+                      row[@"name"], RKFormatPartitionLBA(@(start)), RKFormatPartitionLBA(@(start + size - 1)), RKFormatPartitionLBA(@(size))];
+        }
+        [lines addObject:[NSString stringWithFormat:@"%@\n    镜像：%@", detail, row[@"path"]]];
+    }
+    NSString *mismatchNotice = schemeFullMismatch
+        ? @"\n\n⚠ 已加载方案与设备完整 PL 存在未选分区差异。本次只写入上面列出且已与设备 PL 严格匹配的目标；不会修改未选分区，不会自动写入 Parameter。"
+        : @"";
+    NSString *message = [NSString stringWithFormat:@"设备：%@\nLocationID：%@\n模式：%@\n\n%@%@\n\n确认后将再次执行 LD%@。每一项写入前，设备完整 PL 都必须与本次确认时的快照一致；任何变化都会立即停止。",
+                         [self displayName:device], device[@"location"], [device[@"mode"] uppercaseString],
+                         [lines componentsJoinedByString:@"\n"], mismatchNotice, layout.count ? @" + PL" : @""];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = rows.count > 1 ? @"写入选中的多个分区？" : @"写入选中项？";
+    alert.informativeText = message;
+    NSButton *cancel = [alert addButtonWithTitle:@"取消（默认）"];
+    [alert addButtonWithTitle:@"开始写入"];
+    cancel.keyEquivalent = @"\r";
+    return [alert runModal] == NSAlertSecondButtonReturn;
+}
+
+- (BOOL)partitionFileMatchesSnapshot:(NSDictionary *)row error:(NSString **)message {
+    NSString *path = row[@"path"], *fileError = nil;
+    NSURL *url = [NSURL fileURLWithPath:path ?: @""];
+    if (![self validateReadableFile:url error:&fileError]) { if (message) *message = fileError; return NO; }
+    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSString *logicalError = nil;
+    BOOL sparse = NO;
+    NSNumber *logicalSize = RKPartitionImageLogicalBytes(url, &sparse, &logicalError);
+    BOOL unchanged = [attributes[NSFileSize] isEqual:row[@"verifiedFileSize"]] &&
+                     [(attributes[NSFileSystemFileNumber] ?: @0) isEqual:row[@"verifiedFileNumber"]] &&
+                     [(attributes[NSFileSystemNumber] ?: @0) isEqual:row[@"verifiedFileSystemNumber"]] &&
+                     fabs([attributes[NSFileModificationDate] timeIntervalSince1970] - [row[@"verifiedModificationTime"] doubleValue]) < 0.001 &&
+                     [logicalSize isEqualToNumber:row[@"verifiedLogicalFileSize"]] &&
+                     sparse == [row[@"verifiedSparseImage"] boolValue];
+    if (!unchanged && message) *message = logicalError ?: [NSString stringWithFormat:@"镜像文件在确认后被替换或修改：\n%@", path];
+    return unchanged;
+}
+
+- (void)stopPartitionQueue:(NSArray<NSDictionary *> *)rows
+                 completed:(NSUInteger)completed
+                    reason:(NSString *)reason
+          currentMayBePartial:(BOOL)currentMayBePartial
+                 showAlert:(BOOL)showAlert {
+    self.pollInFlight = NO;
+    self.operationLabel.stringValue = [NSString stringWithFormat:@"队列已停止（%ld/%ld 已明确成功%@）", (long)completed, (long)rows.count,
+                                       currentMayBePartial ? @"，当前项状态不确定" : @""];
+    NSMutableArray<NSString *> *successfulNames = [NSMutableArray array], *notRunNames = [NSMutableArray array];
+    for (NSUInteger index = 0; index < rows.count; index++) {
+        NSString *name = rows[index][@"name"] ?: @"?";
+        if (index < completed) [successfulNames addObject:name];
+        else if (!currentMayBePartial || index > completed) [notRunNames addObject:name];
+    }
+    NSString *partialLine = currentMayBePartial && completed < rows.count
+        ? [NSString stringWithFormat:@"\n当前项：%@ 已启动写入，可能已部分写入，不能视为未修改。", rows[completed][@"name"] ?: @"?"] : @"";
+    NSString *notRunTitle = currentMayBePartial ? @"后续未执行" : @"当前及后续未执行";
+    NSString *message = [NSString stringWithFormat:@"%@\n\n队列已停止。\n已明确成功：%ld/%ld（%@），这些写入不会自动回滚。%@\n%@：%ld/%ld（%@）。",
+                         reason ?: @"本项校验或写入未成功。", (long)completed, (long)rows.count,
+                         successfulNames.count ? [successfulNames componentsJoinedByString:@", "] : @"无", partialLine,
+                         notRunTitle, (long)notRunNames.count, (long)rows.count,
+                         notRunNames.count ? [notRunNames componentsJoinedByString:@", "] : @"无"];
+    [self appendLog:[NSString stringWithFormat:@"✗ %@", message]];
+    if (showAlert && !self.terminating) [self showError:message];
+}
+
+- (void)runNextVerifiedPartitionRow:(NSArray<NSDictionary *> *)rows
+                             device:(NSDictionary *)expectedDevice
+                     expectedLayout:(NSArray<NSDictionary *> *)expectedLayout
+                              index:(NSUInteger)index {
+    if (index >= rows.count) {
+        self.pollInFlight = NO;
+        self.operationLabel.stringValue = @"选中项全部写入完成";
+        [self appendLog:[NSString stringWithFormat:@"✓ %ld/%ld 项均已逐一获得明确成功终态，整个队列成功。", (long)rows.count, (long)rows.count]];
+        return;
+    }
+    if (self.terminating) return;
+    NSURL *tool = self.toolURL;
+    if (!tool) { [self stopPartitionQueue:rows completed:index reason:@"App 内置 upgrade_tool 缺失。" currentMayBePartial:NO showAlert:YES]; return; }
+    NSDictionary *row = rows[index];
+    NSString *kind = row[@"kind"];
+    BOOL partition = [kind isEqualToString:@"partition"];
+    self.pollInFlight = YES;
+    self.operationLabel.stringValue = [NSString stringWithFormat:@"第 %ld/%ld 项：重新绑定设备并校验%@…",
+                                       (long)index + 1, (long)rows.count, partition ? @" PL" : @""];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *ld = RKCapture(tool, @[@"LD"]);
+        NSArray *devices = RKParseDevices(ld[@"output"] ?: @"");
+        NSDictionary *pl = nil, *rfi = nil;
+        NSArray *layout = nil;
+        NSDictionary *actual = nil;
+        if (RKCaptureSucceeded(ld) && devices.count == 1 && RKIsSameEraseTarget(expectedDevice, devices.firstObject) && partition) {
+            NSString *location = devices.firstObject[@"location"];
+            pl = RKCapture(tool, @[@"-s", location, @"PL"]);
+            layout = RKCaptureSucceeded(pl) ? RKParsePartitionList(pl[@"output"] ?: @"") : nil;
+            for (NSDictionary *candidate in layout) if ([candidate[@"name"] isEqualToString:row[@"name"]]) { actual = candidate; break; }
+            if ([row[@"grow"] boolValue] && [actual[@"size"] unsignedLongLongValue] == UINT32_MAX)
+                rfi = RKCapture(tool, @[@"-s", location, @"RFI"]);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) selfRef = weakSelf;
+            if (!selfRef) return;
+            selfRef.pollInFlight = NO;
+            if (selfRef.terminating) { [selfRef finishTerminationIfPossible]; return; }
+            [selfRef updateDevices:devices];
+            NSString *mode = [devices.firstObject[@"mode"] lowercaseString];
+            BOOL expectedMode = [kind isEqualToString:@"loader"] ? [mode isEqualToString:@"maskrom"] : [mode isEqualToString:@"loader"];
+            BOOL sameTarget = RKCaptureSucceeded(ld) && devices.count == 1 && RKIsSameEraseTarget(expectedDevice, devices.firstObject) && expectedMode;
+            if (!sameTarget) {
+                [selfRef stopPartitionQueue:rows completed:index reason:@"执行前设备、LocationID 或模式发生变化。" currentMayBePartial:NO showAlert:YES];
+                return;
+            }
+            unsigned long long resolvedSize = 0;
+            if (partition) {
+                if (!layout.count || !RKPartitionLayoutsEqual(expectedLayout, layout) || ![selfRef partitionRow:row matchesDeviceLayout:layout]) {
+                    [selfRef stopPartitionQueue:rows completed:index reason:[NSString stringWithFormat:@"执行 %@ 前的完整 PL 或目标分区与确认时不一致。", row[@"name"]] currentMayBePartial:NO showAlert:YES];
+                    return;
+                }
+                unsigned long long start = [actual[@"start"] unsignedLongLongValue];
+                resolvedSize = [actual[@"size"] unsignedLongLongValue];
+                if ([row[@"grow"] boolValue] && resolvedSize == UINT32_MAX) {
+                    NSDictionary *flash = RKCaptureSucceeded(rfi) ? RKParseFlashInfo(rfi[@"output"] ?: @"") : nil;
+                    unsigned long long total = [flash[@"sectors"] unsignedLongLongValue];
+                    if (!flash || total <= start) {
+                        [selfRef stopPartitionQueue:rows completed:index reason:@"grow 分区执行前无法通过 RFI 重新确认精确容量。" currentMayBePartial:NO showAlert:YES];
+                        return;
+                    }
+                    resolvedSize = total - start;
+                }
+                if (start != [row[@"verifiedDeviceStart"] unsignedLongLongValue] ||
+                    resolvedSize != [row[@"verifiedDeviceSize"] unsignedLongLongValue]) {
+                    [selfRef stopPartitionQueue:rows completed:index reason:[NSString stringWithFormat:@"%@ 的最终起始 LBA 或解析容量已变化。", row[@"name"]] currentMayBePartial:NO showAlert:YES];
+                    return;
+                }
+            }
+            NSString *fileError = nil;
+            if (![selfRef partitionFileMatchesSnapshot:row error:&fileError]) {
+                [selfRef stopPartitionQueue:rows completed:index reason:fileError currentMayBePartial:NO showAlert:YES];
+                return;
+            }
+            if (partition && [row[@"verifiedLogicalFileSize"] unsignedLongLongValue] > resolvedSize * 512ULL) {
+                [selfRef stopPartitionQueue:rows completed:index reason:[NSString stringWithFormat:@"%@ 镜像的逻辑大小超过最终分区容量。", row[@"name"]] currentMayBePartial:NO showAlert:YES];
+                return;
+            }
+            NSString *location = expectedDevice[@"location"], *path = row[@"path"];
+            NSArray *arguments = nil;
+            NSString *label = nil;
+            if ([kind isEqualToString:@"loader"]) {
+                arguments = @[@"-s", location, @"DB", path];
+                label = @"下载 Loader";
+            } else if ([kind isEqualToString:@"parameter"]) {
+                arguments = @[@"-s", location, @"DI", @"-p", path];
+                label = @"写入 Parameter";
+            } else {
+                arguments = @[@"-s", location, @"DI", [@"-" stringByAppendingString:row[@"name"]], path];
+                label = [NSString stringWithFormat:@"写入分区 %@（%ld/%ld）", row[@"name"], (long)index + 1, (long)rows.count];
+            }
+            [selfRef appendLog:[NSString stringWithFormat:@"队列第 %ld/%ld 项最终校验通过，即将单独执行。", (long)index + 1, (long)rows.count]];
+            [selfRef runOperation:label arguments:arguments completion:^(NSString *output, BOOL success) {
+                (void)output;
+                if (!success) {
+                    [selfRef stopPartitionQueue:rows completed:index reason:[NSString stringWithFormat:@"%@ 未获得明确成功终态或已取消。", row[@"name"]] currentMayBePartial:YES showAlert:YES];
+                    return;
+                }
+                if ([kind isEqualToString:@"parameter"]) {
+                    selfRef.devicePartitionLayout = nil;
+                    [selfRef appendLog:@"Parameter 写入完成。请重新读取设备分区表后再写其他分区。"];
+                }
+                [selfRef runNextVerifiedPartitionRow:rows device:expectedDevice expectedLayout:expectedLayout index:index + 1];
+            }];
+        });
+    });
+}
+
+- (void)executeSelectedPartitionRows:(id)sender {
+    (void)sender;
+    if (self.terminating || self.runner.running || self.operationActive || self.pollInFlight) {
+        [self showError:@"当前有设备检测或烧录操作正在运行。"]; return;
+    }
+    NSMutableArray<NSDictionary *> *selected = [NSMutableArray array];
+    for (NSDictionary *row in self.partitionRows) if ([row[@"selected"] boolValue]) [selected addObject:[row mutableCopy]];
+    if (!selected.count) { [self showError:@"请先勾选要执行的行。"]; return; }
+    BOOL hasLoader = [selected filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"kind == 'loader'"]].count > 0;
+    BOOL hasParameter = [selected filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"kind == 'parameter'"]].count > 0;
+    BOOL requiresPL = !hasLoader && !hasParameter;
+    if ((hasLoader || hasParameter) && selected.count != 1) {
+        [self showError:@"Loader 和 Parameter 都是独立高风险操作，必须各自单独勾选、单独执行。"];
+        return;
+    }
+    NSArray<NSDictionary<NSString *, id> *> *expectedSchemeLayout = nil;
+    NSArray<NSDictionary<NSString *, id> *> *expectedLoadedDeviceLayout = requiresPL ? self.devicePartitionLayout.copy : nil;
+    if (requiresPL && self.activePartitionSchemeID.length) {
+        NSDictionary *scheme = [self activePartitionScheme];
+        expectedSchemeLayout = [self isValidPartitionScheme:scheme] ? RKParseParameterPartitions(scheme[@"parameterText"]) : nil;
+        if (!expectedSchemeLayout.count) {
+            [self showError:@"当前保存的分区表方案已损坏，已阻止写入。请重新导入 parameter.txt。"];
+            return;
+        }
+    }
+    if (hasParameter) {
+        NSDictionary *scheme = [self activePartitionScheme];
+        NSDictionary *parameterRow = selected.firstObject;
+        NSString *parameterError = nil;
+        NSString *materializedText = [self parameterTextAtURL:[NSURL fileURLWithPath:parameterRow[@"path"] ?: @""]
+                                                       encoding:nil bytes:nil error:&parameterError];
+        if (![self isValidPartitionScheme:scheme] || ![materializedText isEqualToString:scheme[@"parameterText"]]) {
+            [self showError:parameterError ?: @"当前 Parameter 副本与已保存方案不一致，已阻止写入。请重新加载该方案。"];
+            return;
+        }
+    }
+    NSRegularExpression *safeName = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" options:0 error:nil];
+    NSSet<NSString *> *ambiguousDIFlags = [NSSet setWithArray:@[@"p", @"b", @"k", @"s", @"r", @"m", @"u", @"t", @"re"]];
+    for (NSDictionary *row in selected) {
+        NSString *path = row[@"path"], *fileError = nil;
+        if (![self validateReadableFile:[NSURL fileURLWithPath:path ?: @""] error:&fileError]) { [self showError:fileError]; return; }
+        NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+        NSMutableDictionary *snapshot = (NSMutableDictionary *)row;
+        snapshot[@"verifiedFileSize"] = attributes[NSFileSize] ?: @0;
+        snapshot[@"verifiedFileNumber"] = attributes[NSFileSystemFileNumber] ?: @0;
+        snapshot[@"verifiedFileSystemNumber"] = attributes[NSFileSystemNumber] ?: @0;
+        snapshot[@"verifiedModificationTime"] = @([attributes[NSFileModificationDate] timeIntervalSince1970]);
+        NSString *imageFormatError = nil;
+        BOOL sparseImage = NO;
+        NSNumber *logicalSize = RKPartitionImageLogicalBytes([NSURL fileURLWithPath:path], &sparseImage, &imageFormatError);
+        if (!logicalSize) { [self showError:imageFormatError ?: @"无法读取镜像头。"]; return; }
+        snapshot[@"verifiedLogicalFileSize"] = logicalSize;
+        snapshot[@"verifiedSparseImage"] = @(sparseImage);
+        if ([row[@"kind"] isEqualToString:@"partition"]) {
+            NSString *partitionName = row[@"name"];
+            BOOL safe = [safeName numberOfMatchesInString:partitionName options:0 range:NSMakeRange(0, partitionName.length)] == 1;
+            if (!safe || [ambiguousDIFlags containsObject:partitionName.lowercaseString]) {
+                [self showError:[NSString stringWithFormat:@"分区名“%@”会与 upgrade_tool 的缩写参数冲突，不能安全转换为 DI 参数。", partitionName]];
+                return;
+            }
+        }
+    }
+    NSURL *tool = self.toolURL;
+    if (!tool) { [self showError:@"App 内置 upgrade_tool 缺失，请重新构建应用。"]; return; }
+    self.pollInFlight = YES;
+    self.operationLabel.stringValue = @"写入前只读预检…";
+    [self appendLog:@"单分区写入只读预检：LD → 绑定 LocationID → PL。"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *ld = RKCapture(tool, @[@"LD"]);
+        NSArray *devices = RKParseDevices(ld[@"output"] ?: @"");
+        NSDictionary *pl = nil;
+        NSDictionary *rfi = nil;
+        BOOL initialNeedsRFI = NO;
+        if (RKCaptureSucceeded(ld) && devices.count == 1) {
+            NSDictionary *device = devices.firstObject;
+            if ([[device[@"mode"] lowercaseString] isEqualToString:@"loader"] && RKDeviceHasUsableLocation(device) && requiresPL) {
+                pl = RKCapture(tool, @[@"-s", device[@"location"], @"PL"]);
+                NSArray *capturedLayout = RKCaptureSucceeded(pl) ? RKParsePartitionList(pl[@"output"] ?: @"") : nil;
+                for (NSDictionary *row in selected) {
+                    if (![row[@"kind"] isEqualToString:@"partition"] || ![row[@"grow"] boolValue]) continue;
+                    for (NSDictionary *partition in capturedLayout) {
+                        if ([partition[@"name"] isEqualToString:row[@"name"]] && [partition[@"size"] unsignedLongLongValue] == UINT32_MAX) {
+                            initialNeedsRFI = YES;
+                            break;
+                        }
+                    }
+                    if (initialNeedsRFI) break;
+                }
+                if (initialNeedsRFI) rfi = RKCapture(tool, @[@"-s", device[@"location"], @"RFI"]);
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) selfRef = weakSelf;
+            if (!selfRef) return;
+            if (selfRef.terminating) { selfRef.pollInFlight = NO; [selfRef finishTerminationIfPossible]; return; }
+            [selfRef updateDevices:devices];
+            NSString *deviceError = [selfRef uniqueLoaderDeviceErrorForCapture:ld devices:devices allowMaskRom:hasLoader];
+            NSArray *initialLayout = requiresPL ? (RKCaptureSucceeded(pl) ? RKParsePartitionList(pl[@"output"] ?: @"") : nil) : @[];
+            NSDictionary *flashInfo = initialNeedsRFI && RKCaptureSucceeded(rfi) ? RKParseFlashInfo(rfi[@"output"] ?: @"") : nil;
+            if (deviceError || (requiresPL && !initialLayout.count) || (initialNeedsRFI && !flashInfo)) {
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = @"写入预检失败";
+                NSString *layoutError = initialNeedsRFI && !flashInfo
+                    ? @"选中了 grow 尾分区，但 RFI 未返回可验证的精确总扇区数，已阻止写入。"
+                    : [NSString stringWithFormat:@"无法解析当前设备 PL，已阻止写入。\n%@", pl[@"output"] ?: @""];
+                [selfRef showError:deviceError ?: layoutError];
+                return;
+            }
+            unsigned long long flashSectors = [flashInfo[@"sectors"] unsignedLongLongValue];
+            BOOL schemeFullMismatch = expectedSchemeLayout.count &&
+                !RKPartitionLayoutsEqual(expectedSchemeLayout, initialLayout);
+            if (expectedLoadedDeviceLayout.count && !RKPartitionLayoutsEqual(expectedLoadedDeviceLayout, initialLayout)) {
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = @"设备分区表已变化";
+                [selfRef showError:@"当前 PL 与点击“设备分区表”时载入的完整布局不一致，已阻止写入。请重新读取设备分区表。"];
+                return;
+            }
+            NSMutableArray<NSDictionary *> *selectedTargets = [NSMutableArray array];
+            for (NSDictionary *row in selected) {
+                if ([row[@"kind"] isEqualToString:@"partition"]) [selectedTargets addObject:row];
+            }
+            if (requiresPL && !RKPartitionTargetsMatchLayout(selectedTargets, initialLayout)) {
+                for (NSDictionary *row in selectedTargets) {
+                    if ([selfRef partitionRow:row matchesDeviceLayout:initialLayout]) continue;
+                    selfRef.pollInFlight = NO;
+                    selfRef.operationLabel.stringValue = @"分区表不匹配";
+                    [selfRef showError:[NSString stringWithFormat:@"分区 %@ 的名称/起始 LBA/大小与当前设备 PL 不一致。\n\n请先单独写入匹配的 Parameter，然后重新执行目标分区写入。", row[@"name"]]];
+                    return;
+                }
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = @"分区表不匹配";
+                [selfRef showError:@"所选目标无法与当前设备 PL 严格匹配，已阻止写入。"];
+                return;
+            }
+            if (schemeFullMismatch) {
+                [selfRef appendLog:@"⚠ 已加载方案与设备完整 PL 存在未选分区差异；所有选中目标的名称/起始 LBA/大小均已严格匹配。本次仅写选中项，不写 Parameter。"];
+            }
+            for (NSDictionary *row in selected) {
+                if ([row[@"kind"] isEqualToString:@"partition"]) {
+                    NSDictionary *actual = [selfRef devicePartitionMatchingRow:row inLayout:initialLayout];
+                    unsigned long long start = [actual[@"start"] unsignedLongLongValue];
+                    unsigned long long size = [actual[@"size"] unsignedLongLongValue];
+                    if ([row[@"grow"] boolValue] && size == UINT32_MAX) {
+                        if (flashSectors <= start) {
+                            selfRef.pollInFlight = NO;
+                            selfRef.operationLabel.stringValue = @"grow 分区越界";
+                            [selfRef showError:[NSString stringWithFormat:@"RFI 总扇区数不大于 %@ 的起始 LBA，已阻止写入。", row[@"name"]]];
+                            return;
+                        }
+                        size = flashSectors - start;
+                    }
+                    NSMutableDictionary *verifiedRow = (NSMutableDictionary *)row;
+                    verifiedRow[@"verifiedDeviceStart"] = @(start);
+                    verifiedRow[@"verifiedDeviceSize"] = @(size);
+                    unsigned long long capacityBytes = size * 512ULL;
+                    if ([row[@"verifiedLogicalFileSize"] unsignedLongLongValue] > capacityBytes) {
+                        selfRef.pollInFlight = NO;
+                        selfRef.operationLabel.stringValue = @"镜像超过分区容量";
+                        [selfRef showError:[NSString stringWithFormat:@"%@ 镜像逻辑大小为 %@，超过设备分区容量 %@，已阻止写入。",
+                                            row[@"name"], RKIECSizeForBytes([row[@"verifiedLogicalFileSize"] unsignedLongLongValue]), RKIECSizeForBytes(capacityBytes)]];
+                        return;
+                    }
+                }
+            }
+            NSDictionary *device = devices.firstObject;
+            [selfRef appendLog:[NSString stringWithFormat:@"✓ 只读预检通过：%@，LocationID=%@，PL=%ld 个分区。", [selfRef displayName:device], device[@"location"], (long)initialLayout.count]];
+            if (![selfRef confirmPartitionRows:selected device:device deviceLayout:initialLayout schemeFullMismatch:schemeFullMismatch]) {
+                selfRef.pollInFlight = NO;
+                selfRef.operationLabel.stringValue = @"已取消写入";
+                [selfRef appendLog:@"■ 用户取消，未执行 DB/DI。"];
+                return;
+            }
+            [selfRef appendLog:@"已确认。队列中每一项都会在自己的 DI/DB 紧前重新执行 LD/PL（grow 另执行 RFI）及文件校验。"];
+            [selfRef runNextVerifiedPartitionRow:selected device:device expectedLayout:initialLayout index:0];
+        });
+    });
 }
 
 - (void)runAdvanced:(NSButton *)sender {
@@ -1084,7 +2013,10 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 
 - (void)downloadBoot {
     NSURL *url = [self openFileWithTitle:@"选择 Loader 文件" types:@[@"bin", @"img"]];
-    if (!url || ![self confirmTitle:@"确认下载 Loader？" message:[NSString stringWithFormat:@"将使用 DB 命令向当前设备发送 %@。", url.lastPathComponent] action:@"下载" critical:NO]) return;
+    if (!url) return;
+    NSString *fileError = nil;
+    if (![self validateReadableFile:url error:&fileError]) { [self showError:fileError]; return; }
+    if (![self confirmTitle:@"确认下载 Loader？" message:[NSString stringWithFormat:@"将使用 DB 命令向唯一 MaskRom 设备发送 %@。", url.lastPathComponent] action:@"下载" critical:NO]) return;
     [self preflightAndRun:@"下载 Loader" arguments:@[@"DB", url.path]];
 }
 
@@ -1403,6 +2335,14 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
                 selfRef.operationLabel.stringValue = @"安全预检失败：DI 需要 Loader";
                 [selfRef showError:@"单分区 DI 只能在 Loader 模式下执行。当前是 MaskRom/MSC 时，请先在“高级功能”中使用匹配芯片的 Loader 执行 DB，等设备重枚为 Loader 后再写入。"]; return;
             }
+            if ([command isEqualToString:@"DB"] && ![mode isEqualToString:@"maskrom"]) {
+                selfRef.operationLabel.stringValue = @"安全预检失败：DB 需要 MaskRom";
+                [selfRef showError:@"下载 Loader（DB）只能在 MaskRom 模式下执行。"]; return;
+            }
+            if ([command isEqualToString:@"DB"] && !RKDeviceHasUsableLocation(device)) {
+                selfRef.operationLabel.stringValue = @"安全预检失败：无 LocationID";
+                [selfRef showError:@"未能获取可用 LocationID，无法绑定 MaskRom 设备，已阻止 DB。"]; return;
+            }
             if (previous.count == 1) {
                 NSDictionary *old = previous.firstObject, *now = fresh.firstObject;
                 BOOL changed = ![old[@"location"] isEqualToString:now[@"location"]] || ([(NSString *)old[@"serial"] length] && ![old[@"serial"] isEqualToString:now[@"serial"]]);
@@ -1412,7 +2352,13 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
                 }
             }
             [selfRef appendLog:[NSString stringWithFormat:@"安全预检通过：%@", [selfRef displayName:fresh.firstObject]]];
-            [selfRef runOperation:label arguments:arguments completion:nil];
+            NSArray<NSString *> *boundArguments = arguments;
+            if ([command isEqualToString:@"DB"] && [arguments.firstObject caseInsensitiveCompare:@"-s"] != NSOrderedSame) {
+                NSMutableArray<NSString *> *bound = [NSMutableArray arrayWithObjects:@"-s", device[@"location"], nil];
+                [bound addObjectsFromArray:arguments];
+                boundArguments = bound;
+            }
+            [selfRef runOperation:label arguments:boundArguments completion:nil];
         });
     });
 }
@@ -1673,16 +2619,39 @@ static NSString *RKIECSizeForBytes(unsigned long long bytes) {
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.partitionRows.count; }
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.partitionRows.count) return nil;
+    NSDictionary *entry = self.partitionRows[(NSUInteger)row];
     NSString *identifier = tableColumn.identifier;
-    if ([identifier isEqualToString:@"check"]) {
+    if ([identifier isEqualToString:@"number"]) {
         NSTextField *number = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)row + 1]];
         number.font = RKWindowsFont(12, NO);
         number.alignment = NSTextAlignmentCenter;
         return number;
     }
-    NSInteger index = [identifier isEqualToString:@"name"] ? 0 : ([identifier isEqualToString:@"desc"] ? 1 : 2);
-    NSTextField *field = [NSTextField labelWithString:self.partitionRows[row][index]];
+    if ([identifier isEqualToString:@"selected"]) {
+        NSButton *checkbox = [NSButton checkboxWithTitle:@"" target:self action:@selector(partitionSelectionChanged:)];
+        checkbox.state = [entry[@"selected"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        checkbox.tag = row;
+        checkbox.alignment = NSTextAlignmentCenter;
+        checkbox.focusRingType = NSFocusRingTypeNone;
+        return checkbox;
+    }
+    if ([identifier isEqualToString:@"browse"]) {
+        RKWindowsButton *button = RKWindowsButtonMake(@"…", self, @selector(partitionBrowseClicked:));
+        button.tag = row;
+        button.font = RKWindowsFont(13, YES);
+        return button;
+    }
+    NSString *value = @"";
+    if ([identifier isEqualToString:@"name"]) value = entry[@"name"] ?: @"";
+    else if ([identifier isEqualToString:@"path"]) value = entry[@"path"] ?: @"";
+    else if ([identifier isEqualToString:@"address"]) value = [entry[@"kind"] isEqualToString:@"partition"] ? RKFormatPartitionLBA(entry[@"start"]) : @"0x00000000";
+    else if ([identifier isEqualToString:@"size"]) value = [entry[@"kind"] isEqualToString:@"partition"] ? RKFormatPartitionSize(entry) : @"—";
+    NSTextField *field = [NSTextField labelWithString:value];
     field.font = RKWindowsFont(12, NO);
+    field.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    field.toolTip = value;
+    if ([identifier isEqualToString:@"address"] || [identifier isEqualToString:@"size"]) field.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
     return field;
 }
 

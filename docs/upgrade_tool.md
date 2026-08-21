@@ -8,7 +8,8 @@ GUI 只调用本地构建时注入的 `Contents/Resources/upgrade_tool`。公开
 | 切换设备 | `SD` |
 | 读取固件信息 | `SFI <Firmware>` |
 | 升级整包固件 | `UF <Firmware> [-noreset]` |
-| 写入分区镜像 | `DI <-p|-b|-k|-s|-r|-m|-u|-t|-re> <Image>` |
+| 写入 Parameter | `-s <LocationID> DI -p <parameter.txt>` |
+| 写入一个或多个分区镜像 | `-s <LocationID> DI -<PartitionName> <Image> [...]` |
 | 下载 Boot | `DB <Loader>` |
 | 全部擦除当前 eMMC 用户区 | 两次 `RFI`，随后 `EL 0 <raw sectors>` |
 | 解包固件 | `EXF <Input> <OutputDir>` |
@@ -19,7 +20,18 @@ GUI 只调用本地构建时注入的 `Contents/Resources/upgrade_tool`。公开
 | 读取能力 / 安全模式 | `RCB` / `RSM` |
 | 复位 / 切换存储 / USB3 | `RD` / `SSD` / `SU3` |
 
+v2.25 除固定缩写外，也支持 `DI -vendor vendor.img` 和 `DI -boot_a boot.img -boot_b boot.img` 这类完整分区名。GUI 从导入的 `parameter.txt` 或当前设备 `PL` 动态生成分区行，不再按芯片写死名称或地址。
+
 `DI -b` 表示写入 **boot 分区**，不表示 Loader。Loader 文件应使用 `DB <Loader>` 或 `UL <Loader>`。`DI` 只在设备处于 Loader 模式时开放；MaskRom 设备需先下载匹配的 Loader。
+
+## 分区表导入与方案库
+
+- `parameter.txt` 的 `CMDLINE:mtdparts=...` 以 512 字节 LBA 为单位；GUI 解析大小、起始地址、名称和末尾 `grow` 分区。
+- 导入后可自定义方案名称。方案库在本机保存一份 parameter 文本副本，不依赖原 U 盘路径；外部镜像不嵌入方案。
+- 导入时会尝试按 `<partition>.img` 自动匹配。`_a` / `_b` 分区还会尝试共用无 slot 后缀的镜像。
+- 普通分区写入前会执行 `LD + -s <LocationID> PL`。每个选中目标的分区名、起始 LBA 和大小必须与设备实时 PL 严格一致；未选分区存在差异时只能在明确警告并再次确认后继续，且不会自动写入 Parameter。确认后每项写入前都会再次比较设备完整 PL 快照。
+- Loader 只允许在 MaskRom 模式下以绑定设备的 `DB` 单独执行；Parameter 只允许在 Loader 模式下以 `DI -p` 单独执行。
+- Android 动态逻辑分区位于物理 `super` 内，`PL` 不会把它们展开为独立行。这类固件应写入与布局匹配的完整 `super.img`，不能猜测 LBA 改用 `WL`。
 
 ## eMMC 用户区全部擦除
 
